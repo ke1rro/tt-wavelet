@@ -39,8 +39,27 @@ ALWI uint32_t reflect(const int32_t index, const uint32_t length) {
   return ttwt::operations::wavelet::make_symmetric_index_i32(index, length);
 }
 
+// Deinterleaves one 16-datum face row: even positions to `a`, odd positions to `b`. The L0 data
+// cache must be on: one load per 16 B line first (misses), then the rest of each line (hits), and
+// four consecutive stores per stream so the store queue merges them into whole 16 B writes.
+ALWI void split16(const uint32_t src_addr, const uint32_t a_addr, const uint32_t b_addr) {
+  const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(src_addr);
+  volatile uint32_t *a = reinterpret_cast<volatile uint32_t *>(a_addr);
+  volatile uint32_t *b = reinterpret_cast<volatile uint32_t *>(b_addr);
+  const uint32_t v0 = src[0], v4 = src[4], v8 = src[8], v12 = src[12];
+  const uint32_t v1 = src[1], v5 = src[5], v9 = src[9], v13 = src[13];
+  const uint32_t v2 = src[2], v6 = src[6], v10 = src[10], v14 = src[14];
+  const uint32_t v3 = src[3], v7 = src[7], v11 = src[11], v15 = src[15];
+  a[0] = v0; a[1] = v2; a[2] = v4; a[3] = v6;
+  b[0] = v1; b[1] = v3; b[2] = v5; b[3] = v7;
+  a[4] = v8; a[5] = v10; a[6] = v12; a[7] = v14;
+  b[4] = v9; b[5] = v11; b[6] = v13; b[7] = v15;
+}
+
 // Forward pass 0: rows [y0, y0 + nr) of the tiled image (one face-row band) into the stacked
-// even/odd frames: padded index t = x + lpx goes to stream t & 1 at split index t >> 1.
+// even/odd frames: padded index t = x + lpx goes to stream t & 1 at split index t >> 1. Tile
+// pieces are double-buffered in the two staging halves (one read transaction id per half), so the
+// DMA of the next group overlaps the deinterleave of the current one.
 template <typename InputAccessor>
 ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const uint32_t staging,
                        const uint32_t staging_bytes, const uint32_t chunk) {
@@ -63,17 +82,19 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
   const uint32_t q = y0 % 16U;
   const uint32_t piece = nr * cfg::kStripBytes;
   const uint32_t tile_bytes = 2U * piece;
-  const uint32_t group = staging_bytes / tile_bytes;
+  const uint32_t half_bytes = staging_bytes / 2U;
+  const uint32_t group = half_bytes / tile_bytes;
   // Element i of stream e in row r lives at frames + 4 * (base_e + r * pitch + i).
   const uint32_t even_base = frames + 4U * (ed - eb);
   const uint32_t odd_base = frames + 4U * (od - ob);
   const uint32_t row_bytes = 4U * pitch;
 
-  for (uint32_t tx0 = 0; tx0 < Wt; tx0 += group) {
+  const auto issue = [&](const uint32_t tx0, const uint32_t half) {
     const uint32_t count = min_u32(group, Wt - tx0);
+    noc_async_read_set_trid(1U + half);
     for (uint32_t t = 0; t < count; ++t) {
       const uint32_t page = ty * Wt + tx0 + t;
-      const uint32_t dst = staging + t * tile_bytes;
+      const uint32_t dst = staging + half * half_bytes + t * tile_bytes;
       if (nr == 16U) {
         noc_async_read(input.get_noc_addr(page, 2U * h * cfg::kFaceBytes), dst, 2U * piece);
       } else {
@@ -84,7 +105,20 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
             dst + piece, piece);
       }
     }
-    noc_async_read_barrier();
+  };
+
+  issue(0, 0);
+  uint32_t half = 0;
+  for (uint32_t tx0 = 0; tx0 < Wt; tx0 += group) {
+    const uint32_t count = min_u32(group, Wt - tx0);
+    if (tx0 + group < Wt) {
+      issue(tx0 + group, half ^ 1U);
+    }
+    noc_async_read_barrier_with_trid(1U + half);
+    // The L0 data cache is not coherent with NoC writes: it is invalidated after the barrier and
+    // switched off again before anything polls L1.
+    set_l1_data_cache<true>();
+    invalidate_l1_cache();
     for (uint32_t t = 0; t < count; ++t) {
       const uint32_t tx = tx0 + t;
 #pragma GCC unroll 1
@@ -101,22 +135,16 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
                                                : odd_base + 4U * (t0 >> 1);
         const uint32_t second_base = even_first ? odd_base + 4U * (t0 >> 1)
                                                 : even_base + 4U * ((t0 + 1U) >> 1);
-        const uint32_t src_base = staging + t * tile_bytes + f * piece;
+        const uint32_t src_base = staging + half * half_bytes + t * tile_bytes + f * piece;
+        if (valid == 16U) {
 #pragma GCC unroll 1
-        for (uint32_t r = 0; r < nr; ++r) {
-          const uint32_t *__restrict src =
-              reinterpret_cast<const uint32_t *>(src_base + r * cfg::kStripBytes);
-          if (valid == 16U) {
-            uint32_t *__restrict a = reinterpret_cast<uint32_t *>(first_base + r * row_bytes);
-            uint32_t *__restrict b = reinterpret_cast<uint32_t *>(second_base + r * row_bytes);
-            const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-            const uint32_t v4 = src[4], v5 = src[5], v6 = src[6], v7 = src[7];
-            const uint32_t v8 = src[8], v9 = src[9], v10 = src[10], v11 = src[11];
-            const uint32_t v12 = src[12], v13 = src[13], v14 = src[14], v15 = src[15];
-            a[0] = v0; b[0] = v1; a[1] = v2; b[1] = v3; a[2] = v4; b[2] = v5; a[3] = v6; b[3] = v7;
-            a[4] = v8; b[4] = v9; a[5] = v10; b[5] = v11; a[6] = v12; b[6] = v13; a[7] = v14;
-            b[7] = v15;
-          } else {
+          for (uint32_t r = 0; r < nr; ++r) {
+            split16(src_base + r * cfg::kStripBytes, first_base + r * row_bytes,
+                    second_base + r * row_bytes);
+          }
+        } else {
+          for (uint32_t r = 0; r < nr; ++r) {
+            const auto *src = reinterpret_cast<const uint32_t *>(src_base + r * cfg::kStripBytes);
             auto *even = reinterpret_cast<uint32_t *>(even_base + r * row_bytes);
             auto *odd = reinterpret_cast<uint32_t *>(odd_base + r * row_bytes);
             for (uint32_t c = 0; c < valid; ++c) {
@@ -127,7 +155,10 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
         }
       }
     }
+    set_l1_data_cache<false>();
+    half ^= 1U;
   }
+  noc_async_read_set_trid(0);
   // Symmetric x extension from the interior samples already in the frames.
   const uint32_t even_lo = (lpx + 1U) / 2U;
   const uint32_t even_hi = (lpx + W + 1U) / 2U;
@@ -253,14 +284,14 @@ ALWI void phase_barrier(const uint32_t sem_arrive_id, const uint32_t sem_go_id,
     auto *arrive = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(sem_arrive_id));
     noc_semaphore_wait(arrive, cores);
     noc_semaphore_set(arrive, 0);
-    auto *one = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(scratch);
-    *one = 1;
+    // Atomic increments: one per core, each core consumes and clears its own.
     for (uint32_t k = 0; k < cores; ++k) {
       const uint32_t packed = get_arg_val<uint32_t>(cfg::kArgCoreList + k);
-      noc_semaphore_set_remote(scratch, get_noc_addr(packed & 0xFFFFU, packed >> 16,
-                                                     static_cast<uint32_t>(get_semaphore(sem_go_id))));
+      noc_semaphore_inc(get_noc_addr(packed & 0xFFFFU, packed >> 16,
+                                     static_cast<uint32_t>(get_semaphore(sem_go_id))),
+                        1);
     }
-    noc_async_write_barrier();
+    noc_async_atomic_barrier();
   }
   noc_semaphore_wait(go, 1);
   noc_semaphore_set(go, 0);
@@ -309,6 +340,13 @@ void kernel_main() {
       free_buffer.pop_front(1);
     }
     const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
+#if defined(FLAT_ABLATE)
+    if ((FLAT_ABLATE & (local < phase0_count ? 256 : 512)) != 0) {
+      ready.reserve_back(1);
+      ready.push_back(1);
+      continue;
+    }
+#endif
     if (local < phase0_count) {
       const uint32_t item = phase0_begin + local;
       if constexpr (inverse) {

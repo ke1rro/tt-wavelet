@@ -298,6 +298,9 @@ run_flat_aligned_group(const uint32_t cb_frames, const std::array<uint32_t, K> h
                        const uint32_t base_page0, const uint32_t source_datum0,
                        const uint32_t block_count) {
   static_assert(K >= 1 && K <= 3, "aligned-tap group holds 1..3 taps");
+#if defined(FLAT_ABLATE) && (FLAT_ABLATE & 4)
+  return;
+#endif
   uint32_t tap_page[3] = {0, 0, 0};
   uint32_t tap_x[3] = {0, 0, 0};
 #pragma GCC unroll 3

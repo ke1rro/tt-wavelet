@@ -840,7 +840,7 @@ constexpr uint32_t kFlat2DDoneCb = tt::CBIndex::c_3;
 constexpr uint32_t kFlat2DFreeCb = tt::CBIndex::c_4;
 constexpr uint32_t kFlat2DReaderStagingCb = tt::CBIndex::c_5;
 constexpr uint32_t kFlat2DWriterStagingCb = tt::CBIndex::c_6;
-constexpr uint32_t kFlat2DReaderStagingBytes = 16U * 1024U;
+constexpr uint32_t kFlat2DReaderStagingBytes = 32U * 1024U;
 constexpr uint32_t kFlat2DWriterStagingBytes = 16U * 1024U;
 constexpr uint32_t kFlat2DReservedL1Bytes = 64U * 1024U;
 constexpr uint32_t kFlat2DSemArrive = 0;
@@ -894,8 +894,9 @@ template <typename MakeRows>
   const uint32_t forced = flat2d_env("TTWT_FLAT2D_ROWS", 0);
   const uint32_t min_chunks = std::max<uint32_t>(1, flat2d_env("TTWT_FLAT2D_ROW_CHUNKS", 2));
   const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * min_chunks));
+  // At most 8 rows unless forced: more, smaller chunks pipeline better (measured at 3200..10240).
   for (const uint32_t rows : {16U, 8U, 4U, 2U, 1U}) {
-    if (forced != 0 ? rows != forced : (rows > target && rows != 1U)) {
+    if (forced != 0 ? rows != forced : ((rows > target || rows > 8U) && rows != 1U)) {
       continue;
     }
     FlatAxisPlan plan = make_rows(rows);
@@ -916,8 +917,9 @@ template <typename MakeStrips>
                                                           const size_t granule) {
   const uint32_t min_units = std::max<uint32_t>(1, flat2d_env("TTWT_FLAT2D_STRIP_UNITS", 2));
   const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, granule));
+  // At least two y chunks: whole-height units pipeline poorly (measured at 5792).
   size_t chunks = std::max<size_t>(
-      1, tt::div_up(size_t{cores} * min_units, size_t{std::max<uint32_t>(1, strip_planes)}));
+      2, tt::div_up(size_t{cores} * min_units, size_t{std::max<uint32_t>(1, strip_planes)}));
   if (const uint32_t forced = flat2d_env("TTWT_FLAT2D_YCHUNKS", 0); forced != 0) {
     chunks = forced;
   }
@@ -982,8 +984,10 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
     }
     return work;
   };
-  const auto work0 = partition(io.phase0_items);
-  const auto work1 = partition(io.phase1_items);
+  // DIAG: TTWT_FLAT2D_SKIP=1/2 drops pass 0/1 work (invalid results; timing only).
+  const uint32_t skip_pass = flat2d_env("TTWT_FLAT2D_SKIP", 0);
+  const auto work0 = partition(skip_pass == 1 ? 0U : io.phase0_items);
+  const auto work1 = partition(skip_pass == 2 ? 0U : io.phase1_items);
 
   auto intermediate =
       wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages, io.im_page_bytes);
@@ -1063,6 +1067,30 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
                        {"LWT_INLINE_TERMINAL_SCALE", "1"}};
   }
   compute.defines.emplace_back("FLAT_PHASES", "2");
+  // Diagnostic only: TTWT_FLAT_ABLATE skips stages (4 compute routes, 256/512 reader pass 0/1,
+  // 1024/2048 writer pass 0/1). Results are invalid; never a benchmark configuration.
+  if (const char *ablate = std::getenv("TTWT_FLAT_ABLATE"); ablate != nullptr && ablate[0] != '\0') {
+    for (auto *kernel : {&reader, &writer, &compute}) {
+      kernel->defines.emplace_back("FLAT_ABLATE", ablate);
+    }
+  }
+  // DIAG: TTWT_FLAT_DEFINES="NAME=VALUE;NAME2" adds kernel defines.
+  if (const char *extra = std::getenv("TTWT_FLAT_DEFINES"); extra != nullptr) {
+    std::string list(extra);
+    size_t pos = 0;
+    while (pos < list.size()) {
+      const size_t end = std::min(list.find(';', pos), list.size());
+      const std::string item = list.substr(pos, end - pos);
+      const size_t eq = item.find('=');
+      if (!item.empty()) {
+        for (auto *kernel : {&reader, &writer, &compute}) {
+          kernel->defines.emplace_back(item.substr(0, eq),
+                                       eq == std::string::npos ? "1" : item.substr(eq + 1));
+        }
+      }
+      pos = end + 1;
+    }
+  }
   compute.defines.emplace_back("FLAT_PHASE0_STRIDE", std::to_string(io.phase0.sample_width));
   compute.defines.emplace_back("FLAT_PHASE1_STRIDE", std::to_string(io.phase1.sample_width));
   std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
