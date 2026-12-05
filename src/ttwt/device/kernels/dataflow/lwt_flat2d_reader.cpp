@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Flat-frame 2D reader (Blackhole). Fills the two flat frames of each chunk, then hands them to
+// compute. Chunks of the two passes form one sequence; between them every reader waits on a
+// device-wide barrier (all writers have finished the first pass and their DRAM writes are acked).
+//   forward pass 0 (rows):   tiled image -> polyphase-split rows with symmetric x extension;
+//   forward pass 1 (strips): 16-column intermediate strips -> polyphase rows, symmetric y extension;
+//   inverse pass 0 (strips): band tile faces -> approximation/detail strip rows;
+//   inverse pass 1 (rows):   intermediate rows -> approximation/detail rows.
+
+#include <cstdint>
+
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_api.h"
+#include "../../../common/signal_extension.hpp"
+#include "../../protocol/flat2d_config.hpp"
+
+#ifndef ALWI
+#define ALWI inline __attribute__((always_inline))
+#endif
+
+namespace {
+
+namespace cfg = ttwt::operations::wavelet::flat2d_config;
+
+ALWI uint32_t geom(const uint32_t index) { return get_common_arg_val<uint32_t>(index); }
+ALWI uint32_t hword(const uint32_t index) {
+  return get_common_arg_val<uint32_t>(cfg::kHorizontalWords + index);
+}
+ALWI uint32_t vword(const uint32_t chunk, const uint32_t index) {
+  return get_common_arg_val<uint32_t>(cfg::kVerticalWords + chunk * cfg::kChunkWords + index);
+}
+ALWI uint32_t min_u32(const uint32_t a, const uint32_t b) { return a < b ? a : b; }
+ALWI uint32_t max_u32(const uint32_t a, const uint32_t b) { return a > b ? a : b; }
+
+ALWI uint32_t reflect(const int32_t index, const uint32_t length) {
+  return ttwt::operations::wavelet::make_symmetric_index_i32(index, length);
+}
+
+// Forward pass 0: rows [y0, y0 + nr) of the tiled image (one face-row band) into the stacked
+// even/odd frames: padded index t = x + lpx goes to stream t & 1 at split index t >> 1.
+template <typename InputAccessor>
+ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const uint32_t staging,
+                       const uint32_t staging_bytes, const uint32_t chunk) {
+  const uint32_t H = geom(cfg::kHeight);
+  const uint32_t W = geom(cfg::kWidth);
+  const uint32_t Wt = geom(cfg::kImageTilesPerRow);
+  const uint32_t R = geom(cfg::kRowsPerChunk);
+  const uint32_t pitch = geom(cfg::kRowPitch);
+  const uint32_t lpx = geom(cfg::kLeftPadX);
+  const uint32_t eb = hword(cfg::kInitBegin0);
+  const uint32_t el = hword(cfg::kInitLength0);
+  const uint32_t ed = hword(cfg::kInitDatum0);
+  const uint32_t ob = hword(cfg::kInitBegin1);
+  const uint32_t ol = hword(cfg::kInitLength1);
+  const uint32_t od = hword(cfg::kInitDatum1);
+  const uint32_t y0 = chunk * R;
+  const uint32_t nr = min_u32(R, H - y0);
+  const uint32_t ty = y0 / 32U;
+  const uint32_t h = (y0 % 32U) / 16U;
+  const uint32_t q = y0 % 16U;
+  const uint32_t piece = nr * cfg::kStripBytes;
+  const uint32_t tile_bytes = 2U * piece;
+  const uint32_t group = staging_bytes / tile_bytes;
+  // Element i of stream e in row r lives at frames + 4 * (base_e + r * pitch + i).
+  const uint32_t even_base = frames + 4U * (ed - eb);
+  const uint32_t odd_base = frames + 4U * (od - ob);
+  const uint32_t row_bytes = 4U * pitch;
+
+  for (uint32_t tx0 = 0; tx0 < Wt; tx0 += group) {
+    const uint32_t count = min_u32(group, Wt - tx0);
+    for (uint32_t t = 0; t < count; ++t) {
+      const uint32_t page = ty * Wt + tx0 + t;
+      const uint32_t dst = staging + t * tile_bytes;
+      if (nr == 16U) {
+        noc_async_read(input.get_noc_addr(page, 2U * h * cfg::kFaceBytes), dst, 2U * piece);
+      } else {
+        noc_async_read(input.get_noc_addr(page, 2U * h * cfg::kFaceBytes + q * cfg::kStripBytes),
+                       dst, piece);
+        noc_async_read(
+            input.get_noc_addr(page, (2U * h + 1U) * cfg::kFaceBytes + q * cfg::kStripBytes),
+            dst + piece, piece);
+      }
+    }
+    noc_async_read_barrier();
+    for (uint32_t t = 0; t < count; ++t) {
+      const uint32_t tx = tx0 + t;
+#pragma GCC unroll 1
+      for (uint32_t f = 0; f < 2U; ++f) {
+        const uint32_t x0 = 32U * tx + 16U * f;
+        if (x0 >= W) {
+          break;
+        }
+        const uint32_t valid = min_u32(16U, W - x0);
+        const uint32_t t0 = x0 + lpx;
+        // first = x[x0 + 2k] -> stream t0 & 1 at (t0 >> 1) + k; second = x[x0 + 2k + 1].
+        const bool even_first = (t0 & 1U) == 0;
+        const uint32_t first_base = even_first ? even_base + 4U * (t0 >> 1)
+                                               : odd_base + 4U * (t0 >> 1);
+        const uint32_t second_base = even_first ? odd_base + 4U * (t0 >> 1)
+                                                : even_base + 4U * ((t0 + 1U) >> 1);
+        const uint32_t src_base = staging + t * tile_bytes + f * piece;
+#pragma GCC unroll 1
+        for (uint32_t r = 0; r < nr; ++r) {
+          const uint32_t *__restrict src =
+              reinterpret_cast<const uint32_t *>(src_base + r * cfg::kStripBytes);
+          if (valid == 16U) {
+            uint32_t *__restrict a = reinterpret_cast<uint32_t *>(first_base + r * row_bytes);
+            uint32_t *__restrict b = reinterpret_cast<uint32_t *>(second_base + r * row_bytes);
+            const uint32_t v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
+            const uint32_t v4 = src[4], v5 = src[5], v6 = src[6], v7 = src[7];
+            const uint32_t v8 = src[8], v9 = src[9], v10 = src[10], v11 = src[11];
+            const uint32_t v12 = src[12], v13 = src[13], v14 = src[14], v15 = src[15];
+            a[0] = v0; b[0] = v1; a[1] = v2; b[1] = v3; a[2] = v4; b[2] = v5; a[3] = v6; b[3] = v7;
+            a[4] = v8; b[4] = v9; a[5] = v10; b[5] = v11; a[6] = v12; b[6] = v13; a[7] = v14;
+            b[7] = v15;
+          } else {
+            auto *even = reinterpret_cast<uint32_t *>(even_base + r * row_bytes);
+            auto *odd = reinterpret_cast<uint32_t *>(odd_base + r * row_bytes);
+            for (uint32_t c = 0; c < valid; ++c) {
+              const uint32_t tt = t0 + c;
+              ((tt & 1U) != 0 ? odd : even)[tt >> 1] = src[c];
+            }
+          }
+        }
+      }
+    }
+  }
+  // Symmetric x extension from the interior samples already in the frames.
+  const uint32_t even_lo = (lpx + 1U) / 2U;
+  const uint32_t even_hi = (lpx + W + 1U) / 2U;
+  const uint32_t odd_lo = lpx / 2U;
+  const uint32_t odd_hi = (lpx + W) / 2U;
+  for (uint32_t r = 0; r < nr; ++r) {
+    auto *even = reinterpret_cast<uint32_t *>(even_base + r * row_bytes);
+    auto *odd = reinterpret_cast<uint32_t *>(odd_base + r * row_bytes);
+    const auto fill = [&](uint32_t *stream, const uint32_t i, const uint32_t parity) {
+      const uint32_t m = reflect(static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpx), W);
+      const uint32_t tt = m + lpx;
+      stream[i] = ((tt & 1U) != 0 ? odd : even)[tt >> 1];
+    };
+    for (uint32_t i = eb; i < min_u32(eb + el, even_lo); ++i) {
+      fill(even, i, 0);
+    }
+    for (uint32_t i = max_u32(eb, even_hi); i < eb + el; ++i) {
+      fill(even, i, 0);
+    }
+    for (uint32_t i = ob; i < min_u32(ob + ol, odd_lo); ++i) {
+      fill(odd, i, 1);
+    }
+    for (uint32_t i = max_u32(ob, odd_hi); i < ob + ol; ++i) {
+      fill(odd, i, 1);
+    }
+  }
+}
+
+// Forward pass 1: polyphase rows of one 16-column strip of an x plane. The intermediate stores
+// strip s of plane p as two column pages (row parity), each a run of 64 B strip rows.
+template <typename ImAccessor>
+ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit) {
+  const uint32_t H = geom(cfg::kHeight);
+  const uint32_t lpy = geom(cfg::kLeftPadY);
+  const uint32_t S = geom(cfg::kStrips);
+  const uint32_t nyc = geom(cfg::kVerticalChunks);
+  const uint32_t p = unit / (S * nyc);
+  const uint32_t rem = unit - p * S * nyc;
+  const uint32_t s = rem / nyc;
+  const uint32_t yc = rem - s * nyc;
+  const uint32_t column0 = (p * S + s) * 2U;
+#pragma GCC unroll 1
+  for (uint32_t parity = 0; parity < 2U; ++parity) {
+    const uint32_t begin = vword(yc, parity == 0 ? cfg::kInitBegin0 : cfg::kInitBegin1);
+    const uint32_t length = vword(yc, parity == 0 ? cfg::kInitLength0 : cfg::kInitLength1);
+    const uint32_t datum = vword(yc, parity == 0 ? cfg::kInitDatum0 : cfg::kInitDatum1);
+    const uint32_t end = begin + length;
+    // Row y = 2i + parity - lpy is interior for i in [lo, hi).
+    const uint32_t lo = max_u32(begin, (lpy + 1U - parity) / 2U);
+    const uint32_t hi = min_u32(end, (lpy + H + 1U - parity) / 2U);
+    const uint32_t dst0 = frames + 4U * datum - begin * cfg::kStripBytes;
+    if (lo < hi) {
+      const uint32_t y = 2U * lo + parity - lpy;
+      noc_async_read(im.get_noc_addr(column0 + (y & 1U), (y >> 1) * cfg::kStripBytes),
+                     dst0 + lo * cfg::kStripBytes, (hi - lo) * cfg::kStripBytes);
+    }
+    for (uint32_t i = begin; i < end; ++i) {
+      if (i >= lo && i < hi) {
+        i = hi - 1U;
+        continue;
+      }
+      const uint32_t y =
+          reflect(static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpy), H);
+      noc_async_read(im.get_noc_addr(column0 + (y & 1U), (y >> 1) * cfg::kStripBytes),
+                     dst0 + i * cfg::kStripBytes, cfg::kStripBytes);
+    }
+  }
+  noc_async_read_barrier();
+}
+
+// Inverse pass 0: strip s of the approximation/detail bands as 16-row face pieces.
+template <typename BandAccessor>
+ALWI void read_band_strip(const BandAccessor &band, const uint32_t dst0, const uint32_t s,
+                          const uint32_t begin, const uint32_t length) {
+  const uint32_t ctx = geom(cfg::kBandTilesPerRow);
+  const uint32_t end = begin + length;
+  uint32_t i = begin;
+  while (i < end) {
+    const uint32_t q = i % 16U;
+    const uint32_t n = min_u32(16U - q, end - i);
+    const uint32_t page = (i / 32U) * ctx + (s >> 1);
+    const uint32_t offset = (2U * ((i % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
+    noc_async_read(band.get_noc_addr(page, offset), dst0 + (i - begin) * cfg::kStripBytes,
+                   n * cfg::kStripBytes);
+    i += n;
+  }
+}
+
+// Inverse pass 1: rows of the approximation/detail x planes (intermediate pages p * H + y).
+template <typename ImAccessor>
+ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk) {
+  const uint32_t H = geom(cfg::kHeight);
+  const uint32_t R = geom(cfg::kRowsPerChunk);
+  const uint32_t pitch = geom(cfg::kRowPitch);
+  const uint32_t y0 = chunk * R;
+  const uint32_t nr = min_u32(R, H - y0);
+#pragma GCC unroll 1
+  for (uint32_t plane = 0; plane < 2U; ++plane) {
+    const uint32_t begin = hword(plane == 0 ? cfg::kInitBegin0 : cfg::kInitBegin1);
+    const uint32_t length = hword(plane == 0 ? cfg::kInitLength0 : cfg::kInitLength1);
+    const uint32_t datum = hword(plane == 0 ? cfg::kInitDatum0 : cfg::kInitDatum1);
+    // Whole 64 B runs: the planner keeps datum and begin congruent mod 16, and the few extra
+    // leading/trailing coefficients land in guard or stale positions outside every cone.
+    const uint32_t begin16 = begin & ~15U;
+    const uint32_t bytes = (((begin + length + 15U) & ~15U) - begin16) * 4U;
+    const uint32_t dst0 = frames + 4U * (datum - (begin - begin16));
+    for (uint32_t r = 0; r < nr; ++r) {
+      noc_async_read(im.get_noc_addr(plane * H + y0 + r, begin16 * 4U), dst0 + 4U * r * pitch,
+                     bytes);
+    }
+  }
+  noc_async_read_barrier();
+}
+
+// Device-wide barrier between the passes. Every writer increments the coordinator's arrival
+// semaphore once its first-pass writes are acked; the coordinator's reader then raises every
+// core's go semaphore. Both semaphores are left at zero for the next launch.
+ALWI void phase_barrier(const uint32_t sem_arrive_id, const uint32_t sem_go_id,
+                        const uint32_t scratch) {
+  auto *go = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(sem_go_id));
+  if (get_arg_val<uint32_t>(cfg::kArgIsCoordinator) != 0) {
+    const uint32_t cores = get_arg_val<uint32_t>(cfg::kArgCoreCount);
+    auto *arrive = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(sem_arrive_id));
+    noc_semaphore_wait(arrive, cores);
+    noc_semaphore_set(arrive, 0);
+    auto *one = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(scratch);
+    *one = 1;
+    for (uint32_t k = 0; k < cores; ++k) {
+      const uint32_t packed = get_arg_val<uint32_t>(cfg::kArgCoreList + k);
+      noc_semaphore_set_remote(scratch, get_noc_addr(packed & 0xFFFFU, packed >> 16,
+                                                     static_cast<uint32_t>(get_semaphore(sem_go_id))));
+    }
+    noc_async_write_barrier();
+  }
+  noc_semaphore_wait(go, 1);
+  noc_semaphore_set(go, 0);
+}
+
+} // namespace
+
+void kernel_main() {
+  constexpr uint32_t cb_ready = get_compile_time_arg_val(0);
+  constexpr uint32_t cb_free = get_compile_time_arg_val(1);
+  constexpr uint32_t cb_frames = get_compile_time_arg_val(2);
+  constexpr uint32_t cb_staging = get_compile_time_arg_val(3);
+  constexpr uint32_t staging_bytes = get_compile_time_arg_val(4);
+  constexpr bool inverse = get_compile_time_arg_val(5) != 0;
+  constexpr uint32_t sem_arrive_id = get_compile_time_arg_val(6);
+  constexpr uint32_t sem_go_id = get_compile_time_arg_val(7);
+  constexpr auto input_args = TensorAccessorArgs<8>();
+  constexpr auto im_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+  constexpr uint32_t im_page_bytes = get_compile_time_arg_val(im_args.next_compile_time_args_offset());
+
+  const uint32_t phase0_begin = get_arg_val<uint32_t>(cfg::kArgPhase0Begin);
+  const uint32_t phase0_count = get_arg_val<uint32_t>(cfg::kArgPhase0Count);
+  const uint32_t phase1_begin = get_arg_val<uint32_t>(cfg::kArgPhase1Begin);
+  const uint32_t phase1_count = get_arg_val<uint32_t>(cfg::kArgPhase1Count);
+  const uint32_t sets = get_arg_val<uint32_t>(cfg::kArgSets);
+  const uint32_t set_bytes = get_arg_val<uint32_t>(cfg::kArgSetBytes);
+
+  const auto in0 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
+  const auto in1 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
+  const auto in2 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
+  const auto in3 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
+  const auto im = TensorAccessor(im_args, get_arg_val<uint32_t>(cfg::kArgIntermediate), im_page_bytes);
+
+  CircularBuffer ready(cb_ready);
+  CircularBuffer free_buffer(cb_free);
+  const uint32_t frames_base = CircularBuffer(cb_frames).get_write_ptr();
+  const uint32_t staging = CircularBuffer(cb_staging).get_write_ptr();
+  const uint32_t total = phase0_count + phase1_count;
+
+  for (uint32_t local = 0; local < total; ++local) {
+    if (local == phase0_count) {
+      phase_barrier(sem_arrive_id, sem_go_id, staging);
+    }
+    if (local >= sets) {
+      free_buffer.wait_front(1);
+      free_buffer.pop_front(1);
+    }
+    const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
+    if (local < phase0_count) {
+      const uint32_t item = phase0_begin + local;
+      if constexpr (inverse) {
+        const uint32_t S = geom(cfg::kStrips);
+        const uint32_t nyc = geom(cfg::kVerticalChunks);
+        const uint32_t p = item / (S * nyc);
+        const uint32_t rem = item - p * S * nyc;
+        const uint32_t s = rem / nyc;
+        const uint32_t yc = rem - s * nyc;
+        const uint32_t ab = vword(yc, cfg::kInitBegin0);
+        const uint32_t db = vword(yc, cfg::kInitBegin1);
+        read_band_strip(p == 0 ? in0 : in1, frames + 4U * vword(yc, cfg::kInitDatum0), s, ab,
+                        vword(yc, cfg::kInitLength0));
+        read_band_strip(p == 0 ? in2 : in3, frames + 4U * vword(yc, cfg::kInitDatum1), s, db,
+                        vword(yc, cfg::kInitLength1));
+        noc_async_read_barrier();
+      } else {
+        forward_rows(in0, frames, staging, staging_bytes, item);
+      }
+    } else {
+      const uint32_t item = phase1_begin + (local - phase0_count);
+      if constexpr (inverse) {
+        inverse_rows(im, frames, item);
+      } else {
+        forward_strip(im, frames, item);
+      }
+    }
+    ready.reserve_back(1);
+    ready.push_back(1);
+  }
+  // Every core takes part in the barrier (it also re-arms its go semaphore for the next launch).
+  if (phase1_count == 0) {
+    phase_barrier(sem_arrive_id, sem_go_id, staging);
+  }
+}

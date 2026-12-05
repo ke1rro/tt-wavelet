@@ -6,6 +6,8 @@
 #include "ttwt/device/execution_observation.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,8 @@
 #include "ttwt/device/wavelet_program_utils.hpp"
 #include "ttwt/device/wavelet_tensor_validation.hpp"
 #include "ttwt/generated/wavelet_schemes/scheme_dispatch.hpp"
+#include "ttwt/device/protocol/flat2d_config.hpp"
+#include "ttwt/planner/flat_plan_2d.hpp"
 #include "ttwt/planner/inverse_plan_2d.hpp"
 #include "ttwt/planner/plan_2d.hpp"
 #include "ttwt/planner/policy.hpp"
@@ -825,6 +829,524 @@ void validate_inverse_inputs_2d(const Ilwt2DParams &operation_attributes,
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Flat-frame 2D path (Blackhole). See planner/flat_plan_2d.hpp and the lwt_flat2d_* kernels.
+// ---------------------------------------------------------------------------------------------
+
+constexpr uint32_t kFlat2DFramesCb = tt::CBIndex::c_0;
+constexpr uint32_t kFlat2DReadyCb = tt::CBIndex::c_1;
+constexpr uint32_t kFlat2DRouteCb = tt::CBIndex::c_2;
+constexpr uint32_t kFlat2DDoneCb = tt::CBIndex::c_3;
+constexpr uint32_t kFlat2DFreeCb = tt::CBIndex::c_4;
+constexpr uint32_t kFlat2DReaderStagingCb = tt::CBIndex::c_5;
+constexpr uint32_t kFlat2DWriterStagingCb = tt::CBIndex::c_6;
+constexpr uint32_t kFlat2DReaderStagingBytes = 16U * 1024U;
+constexpr uint32_t kFlat2DWriterStagingBytes = 16U * 1024U;
+constexpr uint32_t kFlat2DReservedL1Bytes = 64U * 1024U;
+constexpr uint32_t kFlat2DSemArrive = 0;
+constexpr uint32_t kFlat2DSemGo = 1;
+constexpr uint32_t kFlat2DFrameSets = 2;
+constexpr const char *kFlat2DReaderKernel = "dataflow/lwt_flat2d_reader.cpp";
+constexpr const char *kFlat2DWriterKernel = "dataflow/lwt_flat2d_writer.cpp";
+constexpr const char *kFlat2DComputeKernel = "compute/lwt_flat_compute.cpp";
+
+[[nodiscard]] uint32_t flat2d_env(const char *name, const uint32_t fallback) {
+  const char *value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return fallback;
+  }
+  return static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+}
+
+[[nodiscard]] bool flat_2d_enabled(const tt::ARCH architecture) {
+  if (architecture != tt::ARCH::BLACKHOLE) {
+    return false;
+  }
+  const char *disable = std::getenv("TTWT_DISABLE_FLAT_2D");
+  return disable == nullptr || disable[0] == '\0' || disable[0] == '0';
+}
+
+// Bytes of one frame set: two sets share a CB of 16 B pages (at most 65535 pages).
+[[nodiscard]] uint64_t flat2d_set_budget(const uint32_t available_l1_bytes) {
+  const uint64_t fixed =
+      kFlat2DReservedL1Bytes + kFlat2DReaderStagingBytes + kFlat2DWriterStagingBytes;
+  if (available_l1_bytes <= fixed + 64U * 1024U) {
+    return 0;
+  }
+  constexpr uint64_t kMaxFramesBytes = uint64_t{65535} * flat_protocol::kPageElements * sizeof(float);
+  return std::min<uint64_t>(available_l1_bytes - fixed, kMaxFramesBytes) / kFlat2DFrameSets;
+}
+
+[[nodiscard]] bool dram_interleaved(const ttnn::Tensor &tensor) {
+  const auto *buffer = tensor.buffer();
+  return buffer != nullptr && buffer->buffer_type() == tt::tt_metal::BufferType::DRAM &&
+         tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+         tensor.layout() == ttnn::Layout::TILE && buffer->page_size() == kTileBytes;
+}
+
+// Horizontal pass: rows per chunk R (divides 16 so a chunk stays in one face-row band). Prefer the
+// largest R that fits the set budget and still gives every core `min_chunks` chunks.
+template <typename MakeRows>
+[[nodiscard]] std::optional<FlatAxisPlan> pick_rows_plan(MakeRows &&make_rows,
+                                                         const uint32_t height,
+                                                         const uint32_t cores,
+                                                         const uint64_t budget) {
+  const uint32_t forced = flat2d_env("TTWT_FLAT2D_ROWS", 0);
+  const uint32_t min_chunks = std::max<uint32_t>(1, flat2d_env("TTWT_FLAT2D_ROW_CHUNKS", 2));
+  const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * min_chunks));
+  for (const uint32_t rows : {16U, 8U, 4U, 2U, 1U}) {
+    if (forced != 0 ? rows != forced : (rows > target && rows != 1U)) {
+      continue;
+    }
+    FlatAxisPlan plan = make_rows(rows);
+    if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
+      return plan;
+    }
+  }
+  return std::nullopt;
+}
+
+// Vertical pass: y chunks per strip; at least enough units for `min_units` per core.
+template <typename MakeStrips>
+[[nodiscard]] std::optional<FlatAxisPlan> pick_strip_plan(MakeStrips &&make_strips,
+                                                          const size_t out_len,
+                                                          const uint32_t strip_planes,
+                                                          const uint32_t cores,
+                                                          const uint64_t budget,
+                                                          const size_t granule) {
+  const uint32_t min_units = std::max<uint32_t>(1, flat2d_env("TTWT_FLAT2D_STRIP_UNITS", 2));
+  const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, granule));
+  size_t chunks = std::max<size_t>(
+      1, tt::div_up(size_t{cores} * min_units, size_t{std::max<uint32_t>(1, strip_planes)}));
+  if (const uint32_t forced = flat2d_env("TTWT_FLAT2D_YCHUNKS", 0); forced != 0) {
+    chunks = forced;
+  }
+  for (chunks = std::min(chunks, max_chunks);; ++chunks) {
+    FlatAxisPlan plan = make_strips(tt::div_up(out_len, chunks));
+    if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
+      return plan;
+    }
+    if (chunks >= max_chunks) {
+      return std::nullopt;
+    }
+  }
+}
+
+struct Flat2DProgram {
+  FlatAxisPlan phase0;
+  FlatAxisPlan phase1;
+  uint32_t phase0_items{0};
+  uint32_t phase1_items{0};
+  std::array<uint32_t, flat2d_config::kGeometryWords> geometry{};
+  bool inverse{false};
+  const char *scheme_header{};
+  const char *scheme_type{};
+  std::array<const tt::tt_metal::Buffer *, 4> inputs{};
+  std::array<tt::tt_metal::Buffer *, 4> outputs{};
+  uint32_t im_pages{0};
+  uint32_t im_page_bytes{0};
+};
+
+[[nodiscard]] std::vector<uint32_t> flat2d_route_table(const FlatAxisPlan &plan) {
+  std::vector<uint32_t> table;
+  table.reserve(1 + 2 * plan.routes.size());
+  table.push_back(plan.block_count);
+  for (const auto &route : plan.routes) {
+    table.push_back(route.base_page0);
+    table.push_back(route.source_datum0);
+  }
+  return table;
+}
+
+[[nodiscard]] tt::tt_metal::WorkloadDescriptor
+build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const Flat2DProgram &io,
+                      const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  tt::tt_metal::WorkloadDescriptor workload;
+  const auto &horizontal = io.inverse ? io.phase1 : io.phase0;
+  const auto &vertical = io.inverse ? io.phase0 : io.phase1;
+  const uint32_t worker_cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "2D wavelet transforms require at least one worker core");
+  const uint32_t active = std::min(worker_cores, std::max(io.phase0_items, io.phase1_items));
+  std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
+      mesh_device, active, "2D flat active core count exceeds the worker grid");
+  const auto core_set = core_range_set(cores);
+  // Contiguous, balanced item ranges; a pass may have fewer items than cores.
+  const auto partition = [&](const uint32_t items) {
+    std::vector<CoreChunkWork> work;
+    const uint32_t count = static_cast<uint32_t>(cores.size());
+    uint32_t begin = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+      const uint32_t n = items / count + (index < items % count ? 1U : 0U);
+      work.push_back(CoreChunkWork{.core = cores[index], .chunk_begin = begin, .chunk_count = n});
+      begin += n;
+    }
+    return work;
+  };
+  const auto work0 = partition(io.phase0_items);
+  const auto work1 = partition(io.phase1_items);
+
+  auto intermediate =
+      wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages, io.im_page_bytes);
+  tt::tt_metal::Buffer *im_buffer = intermediate->get_backing_buffer();
+  workload.buffers.push_back({intermediate, im_buffer});
+
+  const uint32_t set_datums = std::max(io.phase0.total_datums, io.phase1.total_datums);
+  const uint32_t set_pages = set_datums / flat_protocol::kPageElements;
+  const uint32_t set_bytes = set_datums * static_cast<uint32_t>(sizeof(float));
+  const uint32_t l1_alignment =
+      mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
+
+  tt::tt_metal::ProgramDescriptor descriptor;
+  add_cb(descriptor, core_set, kFlat2DFramesCb, kFlat2DFrameSets * set_pages,
+         flat_protocol::kPageElements * sizeof(float), false);
+  for (const uint32_t cb : {kFlat2DReadyCb, kFlat2DDoneCb, kFlat2DFreeCb}) {
+    add_cb(descriptor, core_set, cb, kFlat2DFrameSets, l1_alignment, false);
+  }
+  add_cb(descriptor, core_set, kFlat2DRouteCb, 1, l1_alignment, false);
+  add_cb(descriptor, core_set, kFlat2DReaderStagingCb, 1, kFlat2DReaderStagingBytes, false);
+  add_cb(descriptor, core_set, kFlat2DWriterStagingCb, 1, kFlat2DWriterStagingBytes, false);
+  for (const uint32_t id : {kFlat2DSemArrive, kFlat2DSemGo}) {
+    descriptor.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+        .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0});
+  }
+
+  std::vector<uint32_t> reader_compile = {
+      kFlat2DReadyCb, kFlat2DFreeCb, kFlat2DFramesCb, kFlat2DReaderStagingCb,
+      kFlat2DReaderStagingBytes, static_cast<uint32_t>(io.inverse), kFlat2DSemArrive, kFlat2DSemGo};
+  tt::tt_metal::TensorAccessorArgs(*io.inputs[0]).append_to(reader_compile);
+  tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(reader_compile);
+  reader_compile.push_back(io.im_page_bytes);
+  std::vector<uint32_t> writer_compile = {
+      kFlat2DDoneCb, kFlat2DFreeCb, kFlat2DFramesCb, kFlat2DWriterStagingCb,
+      kFlat2DWriterStagingBytes, static_cast<uint32_t>(io.inverse), kFlat2DSemArrive};
+  tt::tt_metal::TensorAccessorArgs(*io.outputs[0]).append_to(writer_compile);
+  tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(writer_compile);
+  writer_compile.push_back(io.im_page_bytes);
+
+  std::vector<uint32_t> io_common(io.geometry.begin(), io.geometry.end());
+  io_common.insert(io_common.end(), horizontal.chunk_words.begin(),
+                   horizontal.chunk_words.begin() + flat2d_config::kChunkWords);
+  io_common.insert(io_common.end(), vertical.chunk_words.begin(), vertical.chunk_words.end());
+
+  tt::tt_metal::KernelDescriptor reader;
+  reader.kernel_source = ttwt::detail::runtime_resources::kernel_path(kFlat2DReaderKernel);
+  reader.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(reader);
+  reader.core_ranges = core_set;
+  reader.compile_time_args = std::move(reader_compile);
+  reader.common_runtime_args = io_common;
+  reader.config = tt::tt_metal::ReaderConfigDescriptor{};
+
+  tt::tt_metal::KernelDescriptor writer;
+  writer.kernel_source = ttwt::detail::runtime_resources::kernel_path(kFlat2DWriterKernel);
+  writer.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(writer);
+  writer.core_ranges = core_set;
+  writer.compile_time_args = std::move(writer_compile);
+  writer.common_runtime_args = io_common;
+  writer.config = tt::tt_metal::WriterConfigDescriptor{};
+
+  tt::tt_metal::KernelDescriptor compute;
+  compute.kernel_source = ttwt::detail::runtime_resources::kernel_path(kFlat2DComputeKernel);
+  compute.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(compute);
+  compute.core_ranges = core_set;
+  compute.compile_time_args = {kFlat2DFramesCb, kFlat2DReadyCb, kFlat2DRouteCb, kFlat2DDoneCb};
+  const std::string header = ttwt::detail::runtime_resources::scheme_header(io.scheme_header);
+  if (io.inverse) {
+    compute.defines = {{"ILWT_SCHEME_HEADER", header},
+                       {"ILWT_SCHEME_TYPE", io.scheme_type},
+                       {"ILWT_INLINE_INVERSE_SCALE", "1"}};
+  } else {
+    compute.defines = {{"LWT_SCHEME_HEADER", header},
+                       {"LWT_SCHEME_TYPE", io.scheme_type},
+                       {"LWT_INLINE_TERMINAL_SCALE", "1"}};
+  }
+  compute.defines.emplace_back("FLAT_PHASES", "2");
+  compute.defines.emplace_back("FLAT_PHASE0_STRIDE", std::to_string(io.phase0.sample_width));
+  compute.defines.emplace_back("FLAT_PHASE1_STRIDE", std::to_string(io.phase1.sample_width));
+  std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
+      NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+  unpack_to_dest_mode[kFlat2DFramesCb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+  compute.config = tt::tt_metal::ComputeConfigDescriptor{
+      .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+      .fp32_dest_acc_en = true,
+      .unpack_to_dest_mode = unpack_to_dest_mode,
+  };
+  std::vector<uint32_t> compute_common = flat2d_route_table(io.phase0);
+  const auto table1 = flat2d_route_table(io.phase1);
+  TT_FATAL(table1.size() == compute_common.size(), "2D flat passes disagree on the route count");
+  compute_common.insert(compute_common.end(), table1.begin(), table1.end());
+  compute.common_runtime_args = std::move(compute_common);
+
+  const auto coordinator = mesh_device.worker_core_from_logical_core(cores.front());
+  for (size_t index = 0; index < cores.size(); ++index) {
+    const auto &core = cores[index];
+    const bool is_coordinator = index == 0;
+    tt::tt_metal::KernelDescriptor::RTArgList reader_args;
+    for (const auto *input : io.inputs) {
+      reader_args.push_back(const_cast<tt::tt_metal::Buffer *>(input));
+    }
+    reader_args.push_back(im_buffer);
+    reader_args.push_back(work0[index].chunk_begin);
+    reader_args.push_back(work0[index].chunk_count);
+    reader_args.push_back(work1[index].chunk_begin);
+    reader_args.push_back(work1[index].chunk_count);
+    reader_args.push_back(kFlat2DFrameSets);
+    reader_args.push_back(set_bytes);
+    reader_args.push_back(static_cast<uint32_t>(coordinator.x));
+    reader_args.push_back(static_cast<uint32_t>(coordinator.y));
+    reader_args.push_back(static_cast<uint32_t>(cores.size()));
+    reader_args.push_back(is_coordinator ? 1U : 0U);
+    if (is_coordinator) {
+      for (const auto &other : cores) {
+        const auto noc = mesh_device.worker_core_from_logical_core(other);
+        reader_args.push_back(static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << 16));
+      }
+    }
+    reader.emplace_runtime_args(core, reader_args);
+
+    tt::tt_metal::KernelDescriptor::RTArgList writer_args;
+    for (auto *output : io.outputs) {
+      writer_args.push_back(output);
+    }
+    writer_args.push_back(im_buffer);
+    writer_args.push_back(work0[index].chunk_begin);
+    writer_args.push_back(work0[index].chunk_count);
+    writer_args.push_back(work1[index].chunk_begin);
+    writer_args.push_back(work1[index].chunk_count);
+    writer_args.push_back(kFlat2DFrameSets);
+    writer_args.push_back(set_bytes);
+    writer_args.push_back(static_cast<uint32_t>(coordinator.x));
+    writer_args.push_back(static_cast<uint32_t>(coordinator.y));
+    writer.emplace_runtime_args(core, writer_args);
+
+    tt::tt_metal::KernelDescriptor::RTArgList compute_args;
+    compute_args.push_back(work0[index].chunk_count);
+    compute_args.push_back(kFlat2DFrameSets);
+    compute_args.push_back(set_pages);
+    compute_args.push_back(work1[index].chunk_count);
+    compute.emplace_runtime_args(core, compute_args);
+  }
+  if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
+    std::fprintf(stderr,
+                 "ttwt flat2d: inverse=%d cores=%zu items=%u/%u rows=%u pitch=%u strips=%u "
+                 "ychunks=%u set_datums=%u (h %u v %u) blocks=%u/%u im=%ux%u\n",
+                 static_cast<int>(io.inverse), cores.size(), io.phase0_items, io.phase1_items,
+                 io.geometry[flat2d_config::kRowsPerChunk], io.geometry[flat2d_config::kRowPitch],
+                 io.geometry[flat2d_config::kStrips], io.geometry[flat2d_config::kVerticalChunks],
+                 set_datums, horizontal.total_datums, vertical.total_datums,
+                 io.phase0.block_count, io.phase1.block_count, io.im_pages, io.im_page_bytes);
+  }
+  descriptor.kernels.push_back(std::move(reader));
+  descriptor.kernels.push_back(std::move(compute));
+  descriptor.kernels.push_back(std::move(writer));
+  ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
+                                         static_cast<uint32_t>(tensor_coords.ranges().size())};
+  wavelet_program_utils::append_program_to_mesh_ranges(
+      workload, std::move(descriptor), tensor_coords,
+      "2D wavelet workload has no mesh coordinate range");
+  return workload;
+}
+
+[[nodiscard]] uint32_t flat2d_left_pad(const LiftingForwardPlan &plan) {
+  return plan.preprocess_layout.pad_config.left;
+}
+
+template <typename Scheme>
+[[nodiscard]] std::optional<tt::tt_metal::WorkloadDescriptor> try_build_forward_flat2d_workload(
+    const Lwt2DParams &operation_attributes, const Lwt2DInputs &tensor_args,
+    std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> &outputs,
+    const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  auto &mesh_device = *tensor_args.input.device();
+  if (!flat_2d_enabled(mesh_device.arch()) ||
+      operation_attributes.boundary_mode != BoundaryMode::kSymmetric) {
+    return std::nullopt;
+  }
+  const Logical2DShape shape = logical_2d_shape(tensor_args.input, "2D DWT input");
+  if (shape.batch_count != 1 || !dram_interleaved(tensor_args.input) ||
+      !dram_interleaved(std::get<0>(outputs)) || !dram_interleaved(std::get<1>(outputs)) ||
+      !dram_interleaved(std::get<2>(outputs)) || !dram_interleaved(std::get<3>(outputs))) {
+    return std::nullopt;
+  }
+  const uint32_t H = shape.height;
+  const uint32_t W = shape.width;
+  const auto signal = [](const uint32_t length) {
+    return SignalBuffer{.length = length, .stick_width = kStickWidth, .element_size_bytes = sizeof(float)};
+  };
+  const LiftingForwardPlan y_plan =
+      make_forward_lifting_plan<Scheme>(signal(H), operation_attributes.boundary_mode);
+  const LiftingForwardPlan x_plan =
+      make_forward_lifting_plan<Scheme>(signal(W), operation_attributes.boundary_mode);
+  if (!flat_plan_supported(y_plan) || !flat_plan_supported(x_plan)) {
+    return std::nullopt;
+  }
+  const Logical2DShape band = logical_2d_shape(std::get<0>(outputs), "2D DWT LL output");
+  const uint32_t cx = checked_u32(x_plan.output_length, "2D flat cx");
+  const uint32_t cy = checked_u32(y_plan.output_length, "2D flat cy");
+  if (band.height != cy || band.width != cx) {
+    return std::nullopt;
+  }
+  const uint64_t budget = flat2d_set_budget(operation_attributes.available_l1_bytes);
+  const uint32_t cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "2D wavelet transforms require at least one worker core");
+  const uint32_t strips = tt::div_up(cx, flat2d_config::kStrip);
+  auto rows = pick_rows_plan(
+      [&](const uint32_t r) {
+        return make_flat_forward_axis_plan(x_plan, Scheme::delay_even, Scheme::delay_odd,
+                                           x_plan.output_length, 1, r);
+      },
+      H, cores, budget);
+  auto cols = pick_strip_plan(
+      [&](const size_t len) {
+        return make_flat_forward_axis_plan(y_plan, Scheme::delay_even, Scheme::delay_odd, len,
+                                           flat2d_config::kStrip, 1);
+      },
+      y_plan.output_length, 2U * strips, cores, budget, 32);
+  if (!rows || !cols || rows->chunk_count != 1) {
+    return std::nullopt;
+  }
+  constexpr size_t expected_routes = executable_step_count<Scheme>() - 1U;
+  TT_FATAL(rows->routes.size() == expected_routes && cols->routes.size() == expected_routes,
+           "Flat 2D DWT planner produced {}/{} routes, but the kernel ABI requires {}",
+           rows->routes.size(), cols->routes.size(), expected_routes);
+  // The reader builds the x extension from interior samples, so every interior split index must
+  // lie inside the stored initial intervals.
+  const uint32_t lpx = flat2d_left_pad(x_plan);
+  const uint32_t *words = rows->chunk_words.data();
+  const auto covers = [](const uint32_t begin, const uint32_t length, const uint32_t lo,
+                         const uint32_t hi) { return lo >= hi || (begin <= lo && hi <= begin + length); };
+  if (!covers(words[flat_protocol::kInitBegin0], words[flat_protocol::kInitLength0], (lpx + 1) / 2,
+              (lpx + W + 1) / 2) ||
+      !covers(words[flat_protocol::kInitBegin1], words[flat_protocol::kInitLength1], lpx / 2,
+              (lpx + W) / 2)) {
+    return std::nullopt;
+  }
+  Flat2DProgram io;
+  io.phase0 = std::move(*rows);
+  io.phase1 = std::move(*cols);
+  io.inverse = false;
+  io.phase0_items = tt::div_up(H, io.phase0.rows);
+  io.phase1_items = 2U * strips * io.phase1.chunk_count;
+  io.geometry[flat2d_config::kHeight] = H;
+  io.geometry[flat2d_config::kWidth] = W;
+  io.geometry[flat2d_config::kImageTilesPerRow] = tt::div_up(W, 32U);
+  io.geometry[flat2d_config::kBandTilesPerRow] = tt::div_up(cx, 32U);
+  io.geometry[flat2d_config::kRowsPerChunk] = io.phase0.rows;
+  io.geometry[flat2d_config::kRowPitch] = io.phase0.pitch_datums;
+  io.geometry[flat2d_config::kLeftPadX] = lpx;
+  io.geometry[flat2d_config::kLeftPadY] = flat2d_left_pad(y_plan);
+  io.geometry[flat2d_config::kStrips] = strips;
+  io.geometry[flat2d_config::kVerticalChunks] = io.phase1.chunk_count;
+  io.geometry[flat2d_config::kRowCount] = H;
+  io.geometry[flat2d_config::kParityRows] = tt::div_up(H, 2U);
+  io.scheme_header = Scheme::compute_scheme_header;
+  io.scheme_type = Scheme::compute_scheme_type;
+  io.inputs = {tensor_args.input.buffer(), tensor_args.input.buffer(), tensor_args.input.buffer(),
+               tensor_args.input.buffer()};
+  io.outputs = {std::get<0>(outputs).buffer(), std::get<1>(outputs).buffer(),
+                std::get<2>(outputs).buffer(), std::get<3>(outputs).buffer()};
+  io.im_pages = 2U * strips * 2U;
+  io.im_page_bytes = tt::div_up(H, 2U) * flat2d_config::kStripBytes;
+  return build_flat2d_workload(mesh_device, io, tensor_coords);
+}
+
+template <typename Scheme>
+[[nodiscard]] std::optional<tt::tt_metal::WorkloadDescriptor> try_build_inverse_flat2d_workload(
+    const Ilwt2DParams &operation_attributes, const Ilwt2DInputs &tensor_args,
+    ttnn::Tensor &output, const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  auto &mesh_device = *tensor_args.ll.device();
+  if (!flat_2d_enabled(mesh_device.arch()) ||
+      operation_attributes.boundary_mode != BoundaryMode::kSymmetric) {
+    return std::nullopt;
+  }
+  const Logical2DShape band = logical_2d_shape(tensor_args.ll, "2D ILWT LL input");
+  if (band.batch_count != 1 || !dram_interleaved(tensor_args.ll) ||
+      !dram_interleaved(tensor_args.lh) || !dram_interleaved(tensor_args.hl) ||
+      !dram_interleaved(tensor_args.hh) || !dram_interleaved(output)) {
+    return std::nullopt;
+  }
+  using InverseScheme = typename Scheme::inverse;
+  const uint32_t H = operation_attributes.output_height;
+  const uint32_t W = operation_attributes.output_width;
+  const LiftingInversePlan y_inv = make_inverse_lifting_plan<Scheme>(
+      H, band.height, operation_attributes.boundary_mode);
+  const LiftingInversePlan x_inv = make_inverse_lifting_plan<Scheme>(
+      W, band.width, operation_attributes.boundary_mode);
+  if (!flat_plan_supported(y_inv.forward_trace) || !flat_plan_supported(x_inv.forward_trace)) {
+    return std::nullopt;
+  }
+  const uint32_t cx = band.width;
+  const uint64_t budget = flat2d_set_budget(operation_attributes.available_l1_bytes);
+  const uint32_t cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "2D wavelet transforms require at least one worker core");
+  const uint32_t strips = tt::div_up(cx, flat2d_config::kStrip);
+  auto cols = pick_strip_plan(
+      [&](const size_t len) {
+        return make_flat_inverse_axis_plan(y_inv, Scheme::delay_even, Scheme::delay_odd, len,
+                                           flat2d_config::kStrip, 1);
+      },
+      H, 2U * strips, cores, budget, 64);
+  auto rows = pick_rows_plan(
+      [&](const uint32_t r) {
+        return make_flat_inverse_axis_plan(x_inv, Scheme::delay_even, Scheme::delay_odd, W, 1, r);
+      },
+      H, cores, budget);
+  if (!rows || !cols || rows->chunk_count != 1) {
+    if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
+      std::fprintf(stderr, "ttwt flat2d: inverse plan unavailable rows=%d cols=%d\n",
+                   static_cast<int>(rows.has_value()), static_cast<int>(cols.has_value()));
+    }
+    return std::nullopt;
+  }
+  constexpr size_t expected_routes = executable_step_count<InverseScheme>() - 2U;
+  TT_FATAL(rows->routes.size() == expected_routes && cols->routes.size() == expected_routes,
+           "Flat 2D IDWT planner produced {}/{} routes, but the kernel ABI requires {}",
+           rows->routes.size(), cols->routes.size(), expected_routes);
+  // Rows of coefficients are DMAed straight into the frames in whole 64 B runs: frame datum and
+  // coefficient index must agree mod 16, and the runs must stay inside the intermediate row.
+  const uint32_t *words = rows->chunk_words.data();
+  for (const uint32_t stream : {0U, 1U}) {
+    const uint32_t begin = words[stream == 0 ? flat_protocol::kInitBegin0 : flat_protocol::kInitBegin1];
+    const uint32_t length = words[stream == 0 ? flat_protocol::kInitLength0 : flat_protocol::kInitLength1];
+    const uint32_t datum = words[stream == 0 ? flat_protocol::kInitDatum0 : flat_protocol::kInitDatum1];
+    if ((datum - begin) % 16 != 0 || datum < begin % 16 ||
+        tt::round_up(begin + length, 16U) > strips * flat2d_config::kStrip) {
+      if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
+        std::fprintf(stderr, "ttwt flat2d: inverse rows unsupported stream=%u begin=%u len=%u datum=%u strips=%u\n",
+                     stream, begin, length, datum, strips);
+      }
+      return std::nullopt;
+    }
+  }
+  Flat2DProgram io;
+  io.phase0 = std::move(*cols);
+  io.phase1 = std::move(*rows);
+  io.inverse = true;
+  io.phase0_items = 2U * strips * io.phase0.chunk_count;
+  io.phase1_items = tt::div_up(H, io.phase1.rows);
+  io.geometry[flat2d_config::kHeight] = H;
+  io.geometry[flat2d_config::kWidth] = W;
+  io.geometry[flat2d_config::kImageTilesPerRow] = tt::div_up(W, 32U);
+  io.geometry[flat2d_config::kBandTilesPerRow] = tt::div_up(cx, 32U);
+  io.geometry[flat2d_config::kRowsPerChunk] = io.phase1.rows;
+  io.geometry[flat2d_config::kRowPitch] = io.phase1.pitch_datums;
+  io.geometry[flat2d_config::kLeftPadX] = flat2d_left_pad(x_inv.forward_trace);
+  io.geometry[flat2d_config::kLeftPadY] = flat2d_left_pad(y_inv.forward_trace);
+  io.geometry[flat2d_config::kStrips] = strips;
+  io.geometry[flat2d_config::kVerticalChunks] = io.phase0.chunk_count;
+  io.geometry[flat2d_config::kRowCount] = H;
+  io.geometry[flat2d_config::kParityRows] = tt::div_up(H, 2U);
+  io.scheme_header = InverseScheme::compute_scheme_header;
+  io.scheme_type = InverseScheme::compute_scheme_type;
+  io.inputs = {tensor_args.ll.buffer(), tensor_args.lh.buffer(), tensor_args.hl.buffer(),
+               tensor_args.hh.buffer()};
+  io.outputs = {output.buffer(), output.buffer(), output.buffer(), output.buffer()};
+  io.im_pages = 2U * H;
+  io.im_page_bytes = strips * flat2d_config::kStripBytes;
+  return build_flat2d_workload(mesh_device, io, tensor_coords);
+}
+
 } // namespace
 
 namespace detail {
@@ -834,6 +1356,10 @@ create_lwt_2d_workload(const Lwt2DParams &operation_attributes, const Lwt2DInput
                        Lwt2DOutputs &tensor_return_value,
                        const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   return dispatch_scheme(operation_attributes.scheme_id, [&]<typename Scheme>() {
+    if (auto flat = try_build_forward_flat2d_workload<Scheme>(operation_attributes, tensor_args,
+                                                              tensor_return_value, tensor_coords)) {
+      return std::move(*flat);
+    }
     return build_forward_workload_2d<Scheme>(operation_attributes, tensor_args, tensor_return_value,
                                              tensor_coords);
   });
@@ -878,6 +1404,10 @@ create_ilwt_2d_workload(const Ilwt2DParams &operation_attributes, const Ilwt2DIn
                         ttnn::Tensor &tensor_return_value,
                         const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   return dispatch_scheme(operation_attributes.scheme_id, [&]<typename Scheme>() {
+    if (auto flat = try_build_inverse_flat2d_workload<Scheme>(operation_attributes, tensor_args,
+                                                              tensor_return_value, tensor_coords)) {
+      return std::move(*flat);
+    }
     return build_inverse_workload_2d<Scheme>(operation_attributes, tensor_args, tensor_return_value,
                                              tensor_coords);
   });

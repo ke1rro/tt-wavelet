@@ -9,6 +9,8 @@ set(TT_WAVELET_RUNTIME_FILES
     device/kernels/compute/lwt_flat_compute.cpp
     device/kernels/dataflow/lwt_2d_reader.cpp
     device/kernels/dataflow/lwt_2d_writer.cpp
+    device/kernels/dataflow/lwt_flat2d_reader.cpp
+    device/kernels/dataflow/lwt_flat2d_writer.cpp
     device/kernels/dataflow/lwt_flat_reader.cpp
     device/kernels/dataflow/lwt_flat_writer.cpp
     device/kernels/dataflow/lwt_reader.cpp
@@ -26,6 +28,7 @@ set(TT_WAVELET_RUNTIME_FILES
     device/kernels/sfpi/lwt_sfpi_common.h
     device/kernels/sfpi/scale_sfpi.h
     device/kernels/sfpi/vertical_stencil_sfpi.h
+    device/protocol/flat2d_config.hpp
     device/protocol/lwt_2d_config.hpp
     device/protocol/lwt_config.hpp
     planner/static_scheme.hpp

@@ -289,6 +289,103 @@ run_flat_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t
   }
 }
 
+// Strided aligned taps (2D vertical pass): one sample is Stride datums, so tap j of output datum d
+// reads d + window * Stride + (16 - j) * Stride, always a whole 16 B page for Stride == 16. Up to
+// three taps per call; PostScalePacked != 0 scales the updated base before it is packed.
+template <uint32_t K, uint32_t Stride, uint32_t PostScalePacked>
+WAVELET_1D_STEP_ATTRIBUTES void
+run_flat_aligned_group(const uint32_t cb_frames, const std::array<uint32_t, K> h_coeffs,
+                       const uint32_t base_page0, const uint32_t source_datum0,
+                       const uint32_t block_count) {
+  static_assert(K >= 1 && K <= 3, "aligned-tap group holds 1..3 taps");
+  uint32_t tap_page[3] = {0, 0, 0};
+  uint32_t tap_x[3] = {0, 0, 0};
+#pragma GCC unroll 3
+  for (uint32_t j = 0; j < K; ++j) {
+    const uint32_t datum = source_datum0 + (16U - j) * Stride;
+    tap_page[j] = datum >> 2;
+    tap_x[j] = datum & 3U;
+  }
+  uint32_t base_page = base_page0;
+  copy_init(cb_frames);
+  flat_taps_init();
+  for (uint32_t block = 0; block < block_count; ++block) {
+    tile_regs_acquire();
+#pragma GCC unroll 3
+    for (uint32_t j = 0; j < K; ++j) {
+      UNPACK(TT_SETADCXX(p_setadc::UNP_A, tap_x[j] + 255U, tap_x[j]));
+      copy_tile(cb_frames, tap_page[j], 1 + j);
+      tap_page[j] += kBlockPages;
+    }
+    UNPACK(TTI_SETADCXX(p_setadc::UNP_A, 255, 0));
+    copy_tile(cb_frames, base_page, kDstBase);
+    flat_taps_tile<K>(h_coeffs);
+    if constexpr (PostScalePacked != 0) {
+      scale_tile(kDstBase, PostScalePacked);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile<true>(kDstBase, cb_frames, base_page);
+    tile_regs_release();
+    base_page += kBlockPages;
+  }
+}
+
+// Coefficients h[Offset, Offset + N) with a fused source scale (multiplies every tap) and a fused
+// base scale (applied after the sum, so the taps are divided by it).
+template <uint32_t K, uint32_t Offset, uint32_t N>
+constexpr std::array<uint32_t, N> folded_coeff_group(const std::array<uint32_t, K> &h,
+                                                     const uint32_t source_scale_bits,
+                                                     const uint32_t base_scale_bits) {
+  std::array<uint32_t, N> out{};
+  for (uint32_t i = 0; i < N; ++i) {
+    float value = __builtin_bit_cast(float, h[Offset + i]);
+    if (source_scale_bits != 0) {
+      value = value * __builtin_bit_cast(float, source_scale_bits);
+    }
+    if (base_scale_bits != 0) {
+      value = value / __builtin_bit_cast(float, base_scale_bits);
+    }
+    out[i] = __builtin_bit_cast(uint32_t, value);
+  }
+  return out;
+}
+
+// One predict/update step of a strided pass as ceil(K / 3) aligned-tap groups over the frame.
+// Groups after the first re-read the base the previous group packed, so they hand over through
+// the route token exactly like consecutive routes.
+template <typename Step, uint32_t Stride, uint32_t Group, bool ScaleSource, bool ScaleBase,
+          uint32_t SourceScalePacked, uint32_t BaseScalePacked, uint32_t TerminalScalePacked>
+inline void run_flat_strided_groups(const uint32_t cb_frames, const FlatTokens &tokens,
+                                    const uint32_t base_page0, const uint32_t source_datum0,
+                                    const uint32_t block_count) {
+  constexpr uint32_t K = Step::k;
+  constexpr uint32_t group_count = (K + 2U) / 3U;
+  if constexpr (Group < group_count) {
+    constexpr uint32_t offset = 3U * Group;
+    constexpr uint32_t n = K - offset < 3U ? K - offset : 3U;
+    constexpr bool last = Group + 1U == group_count;
+    constexpr uint32_t post = !last ? 0U : (ScaleBase ? BaseScalePacked : TerminalScalePacked);
+    if constexpr (Group > 0) {
+      flat_route_end(tokens, false);
+      flat_route_begin(tokens, false);
+    }
+    if constexpr (kSpecializePredictUpdateStep) {
+      constexpr std::array<uint32_t, n> h = folded_coeff_group<K, offset, n>(
+          Step::coeff_bits, ScaleSource ? SourceScalePacked : 0U,
+          ScaleBase ? BaseScalePacked : 0U);
+      run_flat_aligned_group<n, Stride, post>(cb_frames, h, base_page0,
+                                              source_datum0 - offset * Stride, block_count);
+    } else {
+      run_flat_aligned_group<n, Stride, 0>(cb_frames, std::array<uint32_t, n>{}, base_page0,
+                                           source_datum0 - offset * Stride, block_count);
+    }
+    run_flat_strided_groups<Step, Stride, Group + 1, ScaleSource, ScaleBase, SourceScalePacked,
+                            BaseScalePacked, TerminalScalePacked>(cb_frames, tokens, base_page0,
+                                                                  source_datum0, block_count);
+  }
+}
+
 inline void run_flat_scale_step(const uint32_t cb_frames, const uint32_t scalar_packed,
                                 const uint32_t base_page0, const uint32_t block_count) {
   uint32_t base_page = base_page0;
@@ -305,20 +402,24 @@ inline void run_flat_scale_step(const uint32_t cb_frames, const uint32_t scalar_
   }
 }
 
-// Common runtime args: [0] block count, then per executed route (base page, source datum).
+// Common runtime args per phase: [block count, then per executed route (base page, source datum)];
+// a two-phase (2D) program appends the second phase's table after the first.
 // Page offset of the frame set the current chunk uses (chunk i -> set i % sets).
 inline uint32_t g_flat_set_pages = 0;
+inline uint32_t g_flat_args_offset = 0;
 
 ALWI uint32_t route_base_page(const uint32_t route) {
-  return get_common_arg_val<uint32_t>(1U + 2U * route) + g_flat_set_pages;
+  return get_common_arg_val<uint32_t>(g_flat_args_offset + 1U + 2U * route) + g_flat_set_pages;
 }
 ALWI uint32_t route_source_datum(const uint32_t route) {
-  return get_common_arg_val<uint32_t>(2U + 2U * route) + 4U * g_flat_set_pages;
+  return get_common_arg_val<uint32_t>(g_flat_args_offset + 2U + 2U * route) +
+         4U * g_flat_set_pages;
 }
 
+// Stride: datums per sample of the pass (1: 1D / 2D horizontal, 16: 2D vertical strips).
 template <typename Scheme, bool InlineTerminalScale, bool InlineInverseScale, bool EvenNeedsScale,
           bool OddNeedsScale, uint32_t EvenScalePacked, uint32_t OddScalePacked, uint32_t StepIndex,
-          uint32_t ExecutableIndex>
+          uint32_t ExecutableIndex, uint32_t Stride>
 inline void run_flat_static_steps(const uint32_t cb_frames, const FlatTokens &tokens,
                                   const uint32_t block_count) {
   constexpr uint32_t route_count =
@@ -328,7 +429,7 @@ inline void run_flat_static_steps(const uint32_t cb_frames, const FlatTokens &to
     if constexpr (Step::type == StepType::kSwap) {
       run_flat_static_steps<Scheme, InlineTerminalScale, InlineInverseScale, OddNeedsScale,
                             EvenNeedsScale, OddScalePacked, EvenScalePacked, StepIndex + 1,
-                            ExecutableIndex>(cb_frames, tokens, block_count);
+                            ExecutableIndex, Stride>(cb_frames, tokens, block_count);
     } else if constexpr (Step::type == StepType::kPredict || Step::type == StepType::kUpdate) {
       constexpr uint32_t last_predict_update = last_predict_update_step_index<Scheme>();
       constexpr bool inline_terminal_scale =
@@ -344,33 +445,40 @@ inline void run_flat_static_steps(const uint32_t cb_frames, const FlatTokens &to
       flat_route_begin(tokens, ExecutableIndex == 0);
       const uint32_t base_page0 = route_base_page(ExecutableIndex);
       const uint32_t source_datum0 = route_source_datum(ExecutableIndex);
-      constexpr bool aligned = kFlatAlignedTaps && Step::k >= 1 && Step::k <= 3 &&
-                               !scale_source && !scale_base;
-      if constexpr (kSpecializePredictUpdateStep) {
-        run_flat_predict_update_step<aligned, Step::k, inline_terminal_scale, scale_bits, scale_source,
-                                     scale_base, source_scale_bits, base_scale_bits>(
-            cb_frames, Step::coeff_bits, base_page0, source_datum0, block_count);
+      if constexpr (Stride != 1) {
+        run_flat_strided_groups<Step, Stride, 0, scale_source, scale_base, source_scale_bits,
+                                base_scale_bits, inline_terminal_scale ? scale_bits : 0U>(
+            cb_frames, tokens, base_page0, source_datum0, block_count);
       } else {
-        constexpr uint32_t k = aligned ? Step::k : 0;
-        run_flat_predict_update_step<aligned, k, false, 0, false, false, 0, 0>(
-            cb_frames, std::array<uint32_t, k>{}, base_page0, source_datum0, block_count);
+        constexpr bool aligned = kFlatAlignedTaps && Step::k >= 1 && Step::k <= 3 &&
+                                 !scale_source && !scale_base;
+        if constexpr (kSpecializePredictUpdateStep) {
+          run_flat_predict_update_step<aligned, Step::k, inline_terminal_scale, scale_bits,
+                                       scale_source, scale_base, source_scale_bits,
+                                       base_scale_bits>(cb_frames, Step::coeff_bits, base_page0,
+                                                        source_datum0, block_count);
+        } else {
+          constexpr uint32_t k = aligned ? Step::k : 0;
+          run_flat_predict_update_step<aligned, k, false, 0, false, false, 0, 0>(
+              cb_frames, std::array<uint32_t, k>{}, base_page0, source_datum0, block_count);
+        }
       }
       flat_route_end(tokens, ExecutableIndex + 1 == route_count);
       run_flat_static_steps<Scheme, InlineTerminalScale, InlineInverseScale,
                             predict ? EvenNeedsScale : false, predict ? false : OddNeedsScale,
-                            EvenScalePacked, OddScalePacked, StepIndex + 1, ExecutableIndex + 1>(
-          cb_frames, tokens, block_count);
+                            EvenScalePacked, OddScalePacked, StepIndex + 1, ExecutableIndex + 1,
+                            Stride>(cb_frames, tokens, block_count);
     } else if constexpr (Step::type == StepType::kScaleEven || Step::type == StepType::kScaleOdd) {
       constexpr uint32_t first_predict_update = first_predict_update_step_index<Scheme>();
       if constexpr (InlineInverseScale && StepIndex < first_predict_update) {
         run_flat_static_steps<Scheme, InlineTerminalScale, InlineInverseScale, EvenNeedsScale,
                               OddNeedsScale, EvenScalePacked, OddScalePacked, StepIndex + 1,
-                              ExecutableIndex>(cb_frames, tokens, block_count);
+                              ExecutableIndex, Stride>(cb_frames, tokens, block_count);
       } else if constexpr (InlineTerminalScale) {
         if constexpr (Step::type == inline_terminal_scale_type<Scheme>()) {
           run_flat_static_steps<Scheme, InlineTerminalScale, InlineInverseScale, EvenNeedsScale,
                                 OddNeedsScale, EvenScalePacked, OddScalePacked, StepIndex + 1,
-                                ExecutableIndex>(cb_frames, tokens, block_count);
+                                ExecutableIndex, Stride>(cb_frames, tokens, block_count);
         } else {
           static_assert(Step::k == 1, "Scale steps must have exactly one coefficient");
           flat_route_begin(tokens, ExecutableIndex == 0);
@@ -379,7 +487,7 @@ inline void run_flat_static_steps(const uint32_t cb_frames, const FlatTokens &to
           flat_route_end(tokens, ExecutableIndex + 1 == route_count);
           run_flat_static_steps<Scheme, InlineTerminalScale, InlineInverseScale, EvenNeedsScale,
                                 OddNeedsScale, EvenScalePacked, OddScalePacked, StepIndex + 1,
-                                ExecutableIndex + 1>(cb_frames, tokens, block_count);
+                                ExecutableIndex + 1, Stride>(cb_frames, tokens, block_count);
         }
       } else {
         static_assert(InlineInverseScale,
@@ -394,6 +502,19 @@ inline void run_flat_static_steps(const uint32_t cb_frames, const FlatTokens &to
   }
 }
 
+#ifndef FLAT_PHASES
+#define FLAT_PHASES 1
+#endif
+#ifndef FLAT_PHASE0_STRIDE
+#define FLAT_PHASE0_STRIDE 1
+#endif
+#ifndef FLAT_PHASE1_STRIDE
+#define FLAT_PHASE1_STRIDE 1
+#endif
+
+// Runtime args: [0] phase-0 chunk count, [1] frame sets, [2] pages per set, [3] phase-1 chunk count
+// (2D only). Chunks of both phases form one sequence, so the frame-set rotation and the reader /
+// writer token protocol continue across the phase boundary.
 template <typename Scheme> void lwt_flat_compute() {
   constexpr uint32_t cb_frames = get_compile_time_arg_val(0);
   const FlatTokens tokens{
@@ -407,15 +528,31 @@ template <typename Scheme> void lwt_flat_compute() {
       maybe_inverse_scale_bits<Scheme, kInlineInverseScale, StepType::kScaleEven>();
   constexpr uint32_t inverse_odd_scale =
       maybe_inverse_scale_bits<Scheme, kInlineInverseScale, StepType::kScaleOdd>();
-  const uint32_t chunk_count = get_arg_val<uint32_t>(0);
+  constexpr uint32_t route_count =
+      flat_route_count<Scheme, kInlineTerminalScale, kInlineInverseScale>();
+  const uint32_t phase0_chunks = get_arg_val<uint32_t>(0);
   const uint32_t sets = get_arg_val<uint32_t>(1);
   const uint32_t set_pages = get_arg_val<uint32_t>(2);
-  const uint32_t block_count = get_common_arg_val<uint32_t>(0);
+  const uint32_t phase1_chunks = FLAT_PHASES > 1 ? get_arg_val<uint32_t>(3) : 0U;
+  const uint32_t phase1_offset = 1U + 2U * route_count;
+  const uint32_t block_count0 = get_common_arg_val<uint32_t>(0);
+  const uint32_t block_count1 = FLAT_PHASES > 1 ? get_common_arg_val<uint32_t>(phase1_offset) : 0U;
+  const uint32_t chunk_count = phase0_chunks + phase1_chunks;
   for (uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
     g_flat_set_pages = sets > 1 ? (chunk & 1U) * set_pages : 0U;
-    run_flat_static_steps<Scheme, kInlineTerminalScale, kInlineInverseScale, kInlineInverseScale,
-                          kInlineInverseScale, inverse_even_scale, inverse_odd_scale, 0, 0>(
-        cb_frames, tokens, block_count);
+    if (chunk < phase0_chunks) {
+      g_flat_args_offset = 0;
+      run_flat_static_steps<Scheme, kInlineTerminalScale, kInlineInverseScale, kInlineInverseScale,
+                            kInlineInverseScale, inverse_even_scale, inverse_odd_scale, 0, 0,
+                            FLAT_PHASE0_STRIDE>(cb_frames, tokens, block_count0);
+    } else {
+#if FLAT_PHASES > 1
+      g_flat_args_offset = phase1_offset;
+      run_flat_static_steps<Scheme, kInlineTerminalScale, kInlineInverseScale, kInlineInverseScale,
+                            kInlineInverseScale, inverse_even_scale, inverse_odd_scale, 0, 0,
+                            FLAT_PHASE1_STRIDE>(cb_frames, tokens, block_count1);
+#endif
+    }
   }
 }
 
