@@ -46,6 +46,23 @@ ALWI const uint32_t *load_chunk_config(const ConfigAccessor &config, const uint3
   return reinterpret_cast<const uint32_t *>(config_buffer.get_read_ptr());
 }
 
+// Bulk reads in pieces through the staging buffer: read a piece, then copy it out. Measured on
+// Blackhole, issuing the next piece before copying (double buffering with transaction ids) is
+// slower here: every core reads the same single-page input bank, and more bytes in flight only
+// add NoC/DRAM queueing.
+#ifndef FLAT_PIECE_BYTES
+#define FLAT_PIECE_BYTES (4U * 1024U)
+#endif
+template <typename Issue, typename Process>
+ALWI void serial_pieces(const uint32_t piece_count, const uint32_t staging_addr, Issue &&issue,
+                        Process &&process) {
+  for (uint32_t piece = 0; piece < piece_count; ++piece) {
+    issue(piece, staging_addr);
+    noc_async_read_barrier();
+    process(piece, staging_addr);
+  }
+}
+
 ALWI primitives::StickReadCache make_cache(const uint32_t cb_input_cache, const uint32_t input_page,
                                            const uint32_t input_page_size) {
   return primitives::StickReadCache{cb_input_cache,
@@ -99,44 +116,56 @@ ALWI void initialize_flat_forward(const InputAccessor &input, const uint32_t eve
 
   for (uint32_t split_index = split_begin; split_index < split_end; ++split_index) {
     if (split_index == fast_begin) {
-      const auto *stage = reinterpret_cast<const float *>(staging_addr);
-      auto *even_out = const_cast<float *>(even_dst) + (fast_begin - even_begin);
-      auto *odd_out = const_cast<float *>(odd_dst) + (fast_begin - odd_begin);
+      auto *even_out = reinterpret_cast<uint32_t *>(even_addr) + (fast_begin - even_begin);
+      auto *odd_out = reinterpret_cast<uint32_t *>(odd_addr) + (fast_begin - odd_begin);
+      constexpr uint32_t kMaxPiecePairs = 8192U;
+      const uint32_t half_bytes =
+          (staging_capacity_bytes < FLAT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U : FLAT_PIECE_BYTES) & ~63U;
+      const uint32_t capacity_pairs = (half_bytes / sizeof(float) - 32U) / 2U;
+      const uint32_t piece_pairs =
+          (capacity_pairs < kMaxPiecePairs ? capacity_pairs : kMaxPiecePairs) & ~15U;
+      const uint32_t total_pairs = fast_end - fast_begin;
+      const uint32_t piece_count = (total_pairs + piece_pairs - 1U) / piece_pairs;
       Noc noc;
-      constexpr uint32_t kMaxPiecePairs = 2048U - 16U;
-      const uint32_t capacity_pairs = (staging_capacity_bytes / sizeof(float) - 32U) / 2U;
-      const uint32_t piece_pairs = capacity_pairs < kMaxPiecePairs ? capacity_pairs : kMaxPiecePairs;
-      uint32_t split = fast_begin;
-      while (split < fast_end) {
-        const uint32_t pairs = fast_end - split < piece_pairs ? fast_end - split : piece_pairs;
-        const uint32_t sample = 2U * split - left_pad;
-        const uint32_t aligned = sample & ~15U;
-        const uint32_t skip = sample - aligned;
-        const uint32_t words = (skip + 2U * pairs + 15U) & ~15U;
-        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-            input, CoreLocalMem<uint32_t>(staging_addr), words * sizeof(float),
-            {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
-        noc.async_read_barrier();
-        const float *in = stage + skip;
-        uint32_t k = 0;
-        for (; k + 16U <= pairs; k += 16U) {
-#pragma GCC unroll 16
-          for (uint32_t j = 0; j < 16U; ++j) {
-            even_out[k + j] = in[2U * (k + j)];
-          }
-#pragma GCC unroll 16
-          for (uint32_t j = 0; j < 16U; ++j) {
-            odd_out[k + j] = in[2U * (k + j) + 1U];
-          }
-        }
-        for (; k < pairs; ++k) {
-          even_out[k] = in[2U * k];
-          odd_out[k] = in[2U * k + 1U];
-        }
-        even_out += pairs;
-        odd_out += pairs;
-        split += pairs;
-      }
+      serial_pieces(
+          piece_count, staging_addr,
+          [&](const uint32_t piece, const uint32_t dst) {
+            const uint32_t split = fast_begin + piece * piece_pairs;
+            const uint32_t pairs = fast_end - split < piece_pairs ? fast_end - split : piece_pairs;
+            const uint32_t sample = 2U * split - left_pad;
+            const uint32_t aligned = sample & ~15U;
+            const uint32_t words = (sample - aligned + 2U * pairs + 15U) & ~15U;
+            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                input, CoreLocalMem<uint32_t>(dst), words * sizeof(float),
+                {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
+          },
+          [&](const uint32_t piece, const uint32_t src) {
+            const uint32_t split = fast_begin + piece * piece_pairs;
+            const uint32_t pairs = fast_end - split < piece_pairs ? fast_end - split : piece_pairs;
+            const uint32_t sample = 2U * split - left_pad;
+            const uint32_t *__restrict in =
+                reinterpret_cast<const uint32_t *>(src) + (sample & 15U);
+            uint32_t *__restrict e = even_out + piece * piece_pairs;
+            uint32_t *__restrict o = odd_out + piece * piece_pairs;
+            uint32_t k = 0;
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 16))
+            for (; k + 8U <= pairs; k += 8U) {
+              const uint32_t *q = in + 2U * k;
+              const uint32_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+              const uint32_t v4 = q[4], v5 = q[5], v6 = q[6], v7 = q[7];
+              const uint32_t v8 = q[8], v9 = q[9], v10 = q[10], v11 = q[11];
+              const uint32_t v12 = q[12], v13 = q[13], v14 = q[14], v15 = q[15];
+              e[k] = v0; o[k] = v1; e[k + 1] = v2; o[k + 1] = v3;
+              e[k + 2] = v4; o[k + 2] = v5; e[k + 3] = v6; o[k + 3] = v7;
+              e[k + 4] = v8; o[k + 4] = v9; e[k + 5] = v10; o[k + 5] = v11;
+              e[k + 6] = v12; o[k + 6] = v13; e[k + 7] = v14; o[k + 7] = v15;
+            }
+            for (; k < pairs; ++k) {
+              e[k] = in[2U * k];
+              o[k] = in[2U * k + 1U];
+            }
+#endif
+          });
       split_index = fast_end - 1U;  // the loop increment resumes at fast_end
       continue;
     }
@@ -160,53 +189,60 @@ ALWI void initialize_flat_inverse(const uint32_t staging_addr, const InputAccess
                                   const uint32_t cb_input_cache, const uint32_t input_page,
                                   const uint32_t input_page_size,
                                   const uint32_t staging_capacity_bytes) {
-  auto *out = reinterpret_cast<float *>(output_addr);
-  if (staging_capacity_bytes >= 128U * sizeof(float)) {
+  if (staging_capacity_bytes >= 256U * sizeof(float)) {
     constexpr uint32_t kStick = ttwt::operations::wavelet::device_protocol::kStickBytes;
-    constexpr uint32_t kMaxPiece = 4096U - 64U;
-    const uint32_t capacity_piece = staging_capacity_bytes / sizeof(float) - 64U;
+    constexpr uint32_t kMaxPiece = 8192U;
+    const uint32_t half_bytes =
+        (staging_capacity_bytes < FLAT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U : FLAT_PIECE_BYTES) & ~63U;
+    const uint32_t capacity_piece = (half_bytes / sizeof(float) - 64U) & ~15U;
     const uint32_t piece = capacity_piece < kMaxPiece ? capacity_piece : kMaxPiece;
-    const auto *stage = reinterpret_cast<const float *>(staging_addr);
+    const uint32_t piece_count = (output_length + piece - 1U) / piece;
     Noc noc;
-    uint32_t index = 0;
-    while (index < output_length) {
-      const uint32_t n = output_length - index < piece ? output_length - index : piece;
-      const uint32_t first = input_begin + index;
-      uint32_t skip;
-      if (input_page_size == kStick) {
-        const uint32_t first_stick = first / 32U;
-        const uint32_t last_stick = (first + n + 31U) / 32U;
-        skip = first % 32U;
-        for (uint32_t s = first_stick; s < last_stick; ++s) {
-          noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-              input, CoreLocalMem<uint32_t>(staging_addr + (s - first_stick) * kStick), kStick,
-              {.page_id = input_page + s, .offset_bytes = 0}, {});
-        }
-      } else {
-        const uint32_t aligned = first & ~15U;
-        skip = first - aligned;
-        const uint32_t words = (skip + n + 15U) & ~15U;
-        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-            input, CoreLocalMem<uint32_t>(staging_addr), words * sizeof(float),
-            {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
-      }
-      noc.async_read_barrier();
-      const float *in = stage + skip;
-      float *dst = out + index;
-      uint32_t k = 0;
-      for (; k + 16U <= n; k += 16U) {
-#pragma GCC unroll 16
-        for (uint32_t j = 0; j < 16U; ++j) {
-          dst[k + j] = in[k + j];
-        }
-      }
-      for (; k < n; ++k) {
-        dst[k] = in[k];
-      }
-      index += n;
-    }
+    serial_pieces(
+        piece_count, staging_addr,
+        [&](const uint32_t k, const uint32_t dst) {
+          const uint32_t index = k * piece;
+          const uint32_t n = output_length - index < piece ? output_length - index : piece;
+          const uint32_t first = input_begin + index;
+          if (input_page_size == kStick) {
+            const uint32_t first_stick = first / 32U;
+            const uint32_t last_stick = (first + n + 31U) / 32U;
+            for (uint32_t st = first_stick; st < last_stick; ++st) {
+              noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                  input, CoreLocalMem<uint32_t>(dst + (st - first_stick) * kStick), kStick,
+                  {.page_id = input_page + st, .offset_bytes = 0}, {});
+            }
+          } else {
+            const uint32_t aligned = first & ~15U;
+            const uint32_t words = (first - aligned + n + 15U) & ~15U;
+            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                input, CoreLocalMem<uint32_t>(dst), words * sizeof(float),
+                {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
+          }
+        },
+        [&](const uint32_t k, const uint32_t src) {
+          const uint32_t index = k * piece;
+          const uint32_t n = output_length - index < piece ? output_length - index : piece;
+          const uint32_t first = input_begin + index;
+          const uint32_t skip = input_page_size == kStick ? first % 32U : first & 15U;
+          const uint32_t *__restrict in = reinterpret_cast<const uint32_t *>(src) + skip;
+          uint32_t *__restrict dst = reinterpret_cast<uint32_t *>(output_addr) + index;
+          uint32_t j = 0;
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 16))
+          for (; j + 8U <= n; j += 8U) {
+            const uint32_t v0 = in[j], v1 = in[j + 1], v2 = in[j + 2], v3 = in[j + 3];
+            const uint32_t v4 = in[j + 4], v5 = in[j + 5], v6 = in[j + 6], v7 = in[j + 7];
+            dst[j] = v0; dst[j + 1] = v1; dst[j + 2] = v2; dst[j + 3] = v3;
+            dst[j + 4] = v4; dst[j + 5] = v5; dst[j + 6] = v6; dst[j + 7] = v7;
+          }
+          for (; j < n; ++j) {
+            dst[j] = in[j];
+          }
+#endif
+        });
     return;
   }
+  auto *out = reinterpret_cast<float *>(output_addr);
   auto input_cache = make_cache(cb_input_cache, input_page, input_page_size);
   for (uint32_t index = 0; index < output_length; ++index) {
     out[index] = primitives::read_source_value(input, input_cache, input_begin + index, input_length);
@@ -225,6 +261,10 @@ void kernel_main() {
   const uint32_t chunk_count = get_arg_val<uint32_t>(5);
   const uint32_t chunks_per_sample = get_arg_val<uint32_t>(6);
   const uint32_t input_pages_per_sample = get_arg_val<uint32_t>(7);
+  // Frame sets: chunk i uses set i % sets, so with two sets the reader fills chunk i + 1 while
+  // compute and the writer still work on chunk i.
+  const uint32_t sets = get_arg_val<uint32_t>(8);
+  const uint32_t set_bytes = get_arg_val<uint32_t>(9);
 
   constexpr uint32_t cb_config = get_compile_time_arg_val(0);
   constexpr uint32_t cb_input_cache = get_compile_time_arg_val(1);
@@ -247,14 +287,15 @@ void kernel_main() {
   CircularBuffer config_buffer(cb_config);
   CircularBuffer ready_buffer(cb_ready);
   CircularBuffer free_buffer(cb_free);
-  const uint32_t frames_addr = CircularBuffer(cb_frames).get_write_ptr();
+  const uint32_t frames_base = CircularBuffer(cb_frames).get_write_ptr();
   const uint32_t staging_addr = CircularBuffer(cb_staging).get_write_ptr();
 
   for (uint32_t local_chunk = 0; local_chunk < chunk_count; ++local_chunk) {
-    if (local_chunk > 0) {
+    if (local_chunk >= sets) {
       free_buffer.wait_front(1);
       free_buffer.pop_front(1);
     }
+    const uint32_t frames_addr = frames_base + (sets > 1 ? (local_chunk & 1U) * set_bytes : 0U);
     const uint32_t global_work_item = chunk_begin + local_chunk;
     const uint32_t batch_index = global_work_item / chunks_per_sample;
     const uint32_t global_chunk = global_work_item - batch_index * chunks_per_sample;
@@ -268,6 +309,7 @@ void kernel_main() {
     const uint32_t addr1 = frames_addr + chunk[kInitDatum1] * sizeof(float);
     config_buffer.pop_front(1);
 
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 1))
     if constexpr (inverse) {
       const auto input1 = TensorAccessor(input1_args, input1_or_length, input_page_size);
       const uint32_t coefficient_length = input_length_or_left_pad;
@@ -282,6 +324,7 @@ void kernel_main() {
                                              left_pad, begin0, length0, begin1, length1, input_page,
                                              input_page_size, staging_addr, staging_bytes);
     }
+#endif
     ready_buffer.reserve_back(1);
     ready_buffer.push_back(1);
   }

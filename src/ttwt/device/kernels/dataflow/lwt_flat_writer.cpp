@@ -59,84 +59,129 @@ ALWI void load_chunk_words(const ConfigAccessor &config, const uint32_t config_a
   config_buffer.pop_front(1);
 }
 
+// Writes `count` whole sticks from L1 (l1_src + i * kStickBytes) to pages first_page + i.
+// Interleaved DRAM puts page p + kBanks in the same bank as page p, one aligned page further on, so
+// each bank residue gets one NoC state and then a register-light write per stick. The bank stride
+// is verified at runtime; any other layout takes the generic per-page path.
+template <typename DstAccessor>
+ALWI void write_sticks(const DstAccessor &dst, const uint32_t first_page, const uint32_t l1_src,
+                       const uint32_t count) {
+  constexpr uint32_t kBanks = 8;
+  bool fast = count >= 2U * kBanks;
+  uint64_t base[kBanks];
+  uint32_t stride = 0;
+  if (fast) {
+#pragma GCC unroll 8
+    for (uint32_t r = 0; r < kBanks; ++r) {
+      base[r] = dst.get_noc_addr(first_page + r);
+    }
+    stride = static_cast<uint32_t>(dst.get_noc_addr(first_page + kBanks)) -
+             static_cast<uint32_t>(base[0]);
+    for (uint32_t r = 0; r < kBanks && fast; ++r) {
+      fast = dst.get_noc_addr(first_page + kBanks + r) == base[r] + stride;
+    }
+  }
+  if (!fast) {
+    Noc noc;
+    for (uint32_t i = 0; i < count; ++i) {
+      noc.async_write(CoreLocalMem<uint32_t>(l1_src + i * kStickBytes), dst, kStickBytes, {},
+                      {.page_id = first_page + i});
+    }
+    return;
+  }
+#pragma GCC unroll 1
+  for (uint32_t r = 0; r < kBanks; ++r) {
+    noc_async_write_one_packet_set_state(base[r], kStickBytes);
+    uint32_t src = l1_src + r * kStickBytes;
+    uint32_t dst_lo = static_cast<uint32_t>(base[r]);
+#pragma GCC unroll 1
+    for (uint32_t i = r; i < count; i += kBanks) {
+      noc_async_write_one_packet_with_state(src, dst_lo);
+      src += kBanks * kStickBytes;
+      dst_lo += stride;
+    }
+  }
+}
+
 // Writes band elements [out_begin, out_begin + length) from a flat L1 run (stick aligned).
 template <typename DstAccessor>
 ALWI void write_band(const DstAccessor &dst, const uint32_t output_page, const uint32_t l1_addr,
                      const uint32_t out_begin, const uint32_t length) {
-  Noc noc;
   const uint32_t first_stick = out_begin / kStickWidth;
   const uint32_t full_sticks = length / kStickWidth;
-  for (uint32_t stick = 0; stick < full_sticks; ++stick) {
-    noc.async_write(CoreLocalMem<uint32_t>(l1_addr + stick * kStickBytes), dst, kStickBytes, {},
-                    {.page_id = output_page + first_stick + stick});
-  }
+  write_sticks(dst, output_page + first_stick, l1_addr, full_sticks);
   const uint32_t tail = length - full_sticks * kStickWidth;
   if (tail != 0) {
+    Noc noc;
     noc.async_write(CoreLocalMem<uint32_t>(l1_addr + full_sticks * kStickBytes), dst,
                     tail * sizeof(float), {},
                     {.page_id = output_page + first_stick + full_sticks});
   }
 }
 
+// out[2j] = first[j], out[2j + 1] = second[j] for one 32-element stick; loads are batched ahead
+// of the stores so the in-order core keeps several L1 loads in flight.
+ALWI void interleave_stick(uint32_t *__restrict out, const uint32_t *__restrict first,
+                           const uint32_t *__restrict second) {
+#pragma GCC unroll 2
+  for (uint32_t j = 0; j < kStickWidth / 2U; j += 8U) {
+    const uint32_t a0 = first[j], a1 = first[j + 1], a2 = first[j + 2], a3 = first[j + 3];
+    const uint32_t a4 = first[j + 4], a5 = first[j + 5], a6 = first[j + 6], a7 = first[j + 7];
+    const uint32_t b0 = second[j], b1 = second[j + 1], b2 = second[j + 2], b3 = second[j + 3];
+    const uint32_t b4 = second[j + 4], b5 = second[j + 5], b6 = second[j + 6], b7 = second[j + 7];
+    uint32_t *o = out + 2U * j;
+    o[0] = a0; o[1] = b0; o[2] = a1; o[3] = b1; o[4] = a2; o[5] = b2; o[6] = a3; o[7] = b3;
+    o[8] = a4; o[9] = b4; o[10] = a5; o[11] = b5; o[12] = a6; o[13] = b6; o[14] = a7; o[15] = b7;
+  }
+}
+
 // out[n] for n in [output_begin, output_end): padded = left_pad + n, split = padded / 2;
 // even padded index -> even frame, odd -> odd frame. output_begin is a multiple of the stick.
+// The staging buffer is split in two halves: one is filled while the other's writes drain.
 template <uint32_t BatchSticks, typename DstAccessor>
 ALWI void write_interleaved(const DstAccessor &dst, const uint32_t output_page,
                             const uint32_t cb_interleave, const uint32_t left_pad,
-                            const float *even, const float *odd, const uint32_t output_begin,
+                            const uint32_t *even, const uint32_t *odd, const uint32_t output_begin,
                             const uint32_t output_length) {
-  CircularBuffer interleave_buffer(cb_interleave);
-  Noc noc;
+  constexpr uint32_t kHalfSticks = BatchSticks / 2U;
+  static_assert(kHalfSticks > 0, "interleave staging needs at least two sticks");
+  const uint32_t staging_base = CircularBuffer(cb_interleave).get_write_ptr();
   const uint32_t output_end = output_begin + output_length;
   const uint32_t first_stick = output_begin / kStickWidth;
   const uint32_t stick_count = (output_length + kStickWidth - 1U) / kStickWidth;
-  for (uint32_t batch_begin = 0; batch_begin < stick_count; batch_begin += BatchSticks) {
+  uint32_t half = 0;
+  for (uint32_t batch_begin = 0; batch_begin < stick_count; batch_begin += kHalfSticks) {
     const uint32_t batch_count =
-        stick_count - batch_begin < BatchSticks ? stick_count - batch_begin : BatchSticks;
-    interleave_buffer.reserve_back(batch_count);
-    const uint32_t staging_base = interleave_buffer.get_write_ptr();
+        stick_count - batch_begin < kHalfSticks ? stick_count - batch_begin : kHalfSticks;
+    const uint32_t staging = staging_base + half * kHalfSticks * kStickBytes;
+    // The writes issued from this half two batches ago must have left L1.
+    noc_async_writes_flushed();
     for (uint32_t batch_stick = 0; batch_stick < batch_count; ++batch_stick) {
-      auto *staging = reinterpret_cast<float *>(staging_base + batch_stick * kStickBytes);
+      auto *out = reinterpret_cast<uint32_t *>(staging + batch_stick * kStickBytes);
       const uint32_t signal_base = (first_stick + batch_begin + batch_stick) * kStickWidth;
       const uint32_t padded_base = left_pad + signal_base;
       const uint32_t split_base = padded_base / 2U;
       if (signal_base + kStickWidth <= output_end) {
         if ((padded_base & 1U) == 0) {
-          const float *e = even + split_base;
-          const float *o = odd + split_base;
-#pragma GCC unroll 16
-          for (uint32_t j = 0; j < kStickWidth / 2U; ++j) {
-            staging[2U * j] = e[j];
-            staging[2U * j + 1U] = o[j];
-          }
+          interleave_stick(out, even + split_base, odd + split_base);
         } else {
-          const float *o = odd + split_base;
-          const float *e = even + split_base + 1U;
-#pragma GCC unroll 16
-          for (uint32_t j = 0; j < kStickWidth / 2U; ++j) {
-            staging[2U * j] = o[j];
-            staging[2U * j + 1U] = e[j];
-          }
+          interleave_stick(out, odd + split_base, even + split_base + 1U);
         }
       } else {
         for (uint32_t lane = 0; lane < kStickWidth; ++lane) {
           const uint32_t signal_index = signal_base + lane;
-          float value = 0.0F;
+          uint32_t value = 0;
           if (signal_index < output_end) {
             const uint32_t padded_index = left_pad + signal_index;
             const uint32_t split_index = padded_index / 2U;
             value = (padded_index & 1U) == 0 ? even[split_index] : odd[split_index];
           }
-          staging[lane] = value;
+          out[lane] = value;
         }
       }
-      noc.async_write(CoreLocalMem<uint32_t>(staging_base + batch_stick * kStickBytes), dst,
-                      kStickBytes, {}, {.page_id = output_page + first_stick + batch_begin + batch_stick});
     }
-    noc.async_write_barrier();
-    interleave_buffer.push_back(batch_count);
-    interleave_buffer.wait_front(batch_count);
-    interleave_buffer.pop_front(batch_count);
+    write_sticks(dst, output_page + first_stick + batch_begin, staging, batch_count);
+    half ^= 1U;
   }
 }
 
@@ -151,6 +196,8 @@ void kernel_main() {
   const uint32_t chunks_per_sample = get_arg_val<uint32_t>(5);
   const uint32_t output_pages_per_sample = get_arg_val<uint32_t>(6);
   const uint32_t left_pad = get_arg_val<uint32_t>(7);
+  const uint32_t sets = get_arg_val<uint32_t>(8);
+  const uint32_t set_bytes = get_arg_val<uint32_t>(9);
 
   constexpr uint32_t cb_config = get_compile_time_arg_val(0);
   constexpr uint32_t cb_done = get_compile_time_arg_val(1);
@@ -165,7 +212,7 @@ void kernel_main() {
 
   CircularBuffer done_buffer(cb_done);
   CircularBuffer free_buffer(cb_free);
-  const uint32_t frames_addr = CircularBuffer(cb_frames).get_read_ptr();
+  const uint32_t frames_base = CircularBuffer(cb_frames).get_read_ptr();
   const auto output0 = TensorAccessor(output_args, output0_addr, output_page_size);
   const auto output1 = TensorAccessor(output_args, output1_addr, output_page_size);
   Noc noc;
@@ -179,6 +226,8 @@ void kernel_main() {
     load_chunk_words(config_args, chunk_config_addr, cb_config, global_chunk, words);
 
     done_buffer.wait_front(1);
+    const uint32_t frames_addr = frames_base + (sets > 1 ? (local_chunk & 1U) * set_bytes : 0U);
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 2))
     if constexpr (inverse) {
       // Indexed by split index: element s lives at frame offset (offset + s - begin).
       const uint32_t even_addr =
@@ -187,8 +236,8 @@ void kernel_main() {
       const uint32_t odd_addr =
           frames_addr +
           (words[kOddFrameDatum] + words[kOddOffset] - words[kOddBegin]) * sizeof(float);
-      const auto *even = reinterpret_cast<const float *>(even_addr);
-      const auto *odd = reinterpret_cast<const float *>(odd_addr);
+      const auto *even = reinterpret_cast<const uint32_t *>(even_addr);
+      const auto *odd = reinterpret_cast<const uint32_t *>(odd_addr);
       write_interleaved<interleave_batch_sticks>(output0, output_page, cb_interleave, left_pad,
                                                  even, odd, words[kOutBegin], words[kOutLength]);
     } else {
@@ -196,12 +245,15 @@ void kernel_main() {
                  words[kOutBegin], words[kOutLength]);
       write_band(output1, output_page, frames_addr + words[kFinalOddDatum] * sizeof(float),
                  words[kOutBegin], words[kOutLength]);
-      noc.async_write_barrier();
+      // The frames may be refilled once the writes have read them; acks are awaited at the end.
+      noc_async_writes_flushed();
     }
+#endif
     done_buffer.pop_front(1);
-    if (local_chunk + 1 < chunk_count) {
+    if (local_chunk + sets < chunk_count) {
       free_buffer.reserve_back(1);
       free_buffer.push_back(1);
     }
   }
+  noc.async_write_barrier();
 }

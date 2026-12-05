@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <cstdint>
@@ -1051,7 +1052,7 @@ constexpr uint32_t kFlatReaderConfigCb = tt::CBIndex::c_6;
 constexpr uint32_t kFlatWriterConfigCb = tt::CBIndex::c_7;
 constexpr uint32_t kFlatInputCacheCb = tt::CBIndex::c_8;
 constexpr uint32_t kFlatInterleaveCb = tt::CBIndex::c_9;
-constexpr uint32_t kFlatStagingBytes = 16U * 1024U + 256U;
+constexpr uint32_t kFlatStagingBytes = 4U * 1024U + 256U;  // one 4 KiB DMA piece (measured best)
 constexpr uint32_t kFlatReservedL1Bytes = 64U * 1024U;
 
 [[nodiscard]] bool flat_1d_enabled(const tt::ARCH architecture) {
@@ -1062,10 +1063,44 @@ constexpr uint32_t kFlatReservedL1Bytes = 64U * 1024U;
   return disable == nullptr || disable[0] == '\0' || disable[0] == '0';
 }
 
+[[nodiscard]] uint32_t flat_env_u32(const char *name, const uint32_t fallback) {
+  const char *value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return fallback;
+  }
+  return static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+}
+
+// Frame sets per core: 2 double-buffers chunks so reader, compute and writer overlap.
+[[nodiscard]] uint32_t flat_frame_sets() {
+  return std::clamp<uint32_t>(flat_env_u32("TTWT_FLAT_SETS", 2), 1, 2);
+}
+
+// Minimum chunks per core: more chunks shorten the pipeline fill/drain of the double-buffered
+// frames but add halo, block rounding and per-chunk synchronization. Measured on Blackhole p150
+// (10M and 33.5M samples, bior3.9/coif5/coif17): the forward is flat from 8 chunks per core; the
+// inverse, whose interleaving writer is the slowest stage, keeps improving down to ~8K output
+// samples per chunk.
+[[nodiscard]] uint32_t flat_chunks_per_core(const uint32_t sets, const bool inverse,
+                                            const size_t samples_per_core) {
+  if (sets < 2) {
+    return std::max<uint32_t>(1, flat_env_u32("TTWT_FLAT_CHUNKS_PER_CORE", 1));
+  }
+  constexpr uint32_t kMinChunks = 8;
+  constexpr size_t kInverseChunkSamples = 8192;
+  const uint32_t policy =
+      inverse ? static_cast<uint32_t>(std::max<size_t>(
+                    kMinChunks, tt::div_up(samples_per_core, kInverseChunkSamples)))
+              : kMinChunks;
+  return std::max<uint32_t>(1, flat_env_u32("TTWT_FLAT_CHUNKS_PER_CORE", policy));
+}
+
 [[nodiscard]] uint64_t flat_frames_budget(const uint32_t available_l1_bytes) {
   TT_FATAL(available_l1_bytes > kFlatReservedL1Bytes + 64U * 1024U,
            "Flat 1D path needs more free L1 than the {} bytes available", available_l1_bytes);
-  return uint64_t{available_l1_bytes} - kFlatReservedL1Bytes;
+  // The frames CB uses 16 B pages and a CB holds at most 65535 pages.
+  constexpr uint64_t kMaxFramesBytes = uint64_t{65535} * flat_protocol::kPageElements * sizeof(float);
+  return std::min<uint64_t>(uint64_t{available_l1_bytes} - kFlatReservedL1Bytes, kMaxFramesBytes);
 }
 
 struct FlatProgramInputs {
@@ -1088,12 +1123,15 @@ struct FlatProgramInputs {
     const uint32_t chunks_per_sample, const uint32_t input_pages_per_sample,
     const uint32_t output_pages_per_sample, const uint32_t l1_alignment_bytes) {
   tt::tt_metal::ProgramDescriptor descriptor;
-  add_circular_buffer(descriptor, cores, kFlatFramesCb,
-                      flat.total_datums / flat_protocol::kPageElements,
+  const uint32_t sets = flat_frame_sets();
+  const uint32_t set_pages = flat.total_datums / flat_protocol::kPageElements;
+  const uint32_t set_bytes = flat.total_datums * static_cast<uint32_t>(sizeof(float));
+  add_circular_buffer(descriptor, cores, kFlatFramesCb, sets * set_pages,
                       flat_protocol::kPageElements * sizeof(float));
-  for (const uint32_t cb : {kFlatReadyCb, kFlatRouteCb, kFlatDoneCb, kFlatFreeCb}) {
-    add_circular_buffer(descriptor, cores, cb, 1, l1_alignment_bytes);
+  for (const uint32_t cb : {kFlatReadyCb, kFlatDoneCb, kFlatFreeCb}) {
+    add_circular_buffer(descriptor, cores, cb, sets, l1_alignment_bytes);
   }
+  add_circular_buffer(descriptor, cores, kFlatRouteCb, 1, l1_alignment_bytes);
   add_circular_buffer(descriptor, cores, kFlatStagingCb, 1, kFlatStagingBytes);
   add_circular_buffer(descriptor, cores, kFlatReaderConfigCb, 1,
                       device_protocol::kLwtChunkConfigPageBytes);
@@ -1175,6 +1213,37 @@ struct FlatProgramInputs {
         {"LWT_INLINE_TERMINAL_SCALE", "1"},
     };
   }
+  // Diagnostic only (not a benchmark configuration): TTWT_FLAT_ABLATE bitmask skips
+  // 1 reader DRAM init, 2 writer DRAM output, 4 compute routes, 8 SFPU stencil.
+  if (const char *ablate = std::getenv("TTWT_FLAT_ABLATE"); ablate != nullptr && ablate[0] != '\0') {
+    for (auto *kernel : {&reader_descriptor, &writer_descriptor, &compute_descriptor}) {
+      kernel->defines.emplace_back("FLAT_ABLATE", ablate);
+    }
+  }
+  // Diagnostic only: TTWT_FLAT_DEFINES="NAME=VALUE;NAME2=VALUE2" adds kernel defines.
+  if (const char *extra = std::getenv("TTWT_FLAT_DEFINES"); extra != nullptr) {
+    std::string list(extra);
+    size_t pos = 0;
+    while (pos < list.size()) {
+      const size_t end = std::min(list.find(';', pos), list.size());
+      const std::string item = list.substr(pos, end - pos);
+      const size_t eq = item.find('=');
+      if (!item.empty()) {
+        for (auto *kernel : {&reader_descriptor, &writer_descriptor, &compute_descriptor}) {
+          kernel->defines.emplace_back(item.substr(0, eq),
+                                       eq == std::string::npos ? "1" : item.substr(eq + 1));
+        }
+      }
+      pos = end + 1;
+    }
+  }
+  if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
+    std::fprintf(stderr,
+                 "ttwt flat: inverse=%d sets=%u chunks_per_sample=%u cores=%zu frame=%u "
+                 "blocks=%u total_datums=%u routes=%zu\n",
+                 static_cast<int>(io.inverse), sets, chunks_per_sample, work.size(),
+                 flat.frame_elements, flat.block_count, flat.total_datums, flat.routes.size());
+  }
   add_runtime_resource_include_path(compute_descriptor);
   compute_descriptor.config = tt::tt_metal::ComputeConfigDescriptor{
       .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
@@ -1206,10 +1275,14 @@ struct FlatProgramInputs {
     reader_args.push_back(core_work.chunk_count);
     reader_args.push_back(chunks_per_sample);
     reader_args.push_back(input_pages_per_sample);
+    reader_args.push_back(sets);
+    reader_args.push_back(set_bytes);
     reader_descriptor.emplace_runtime_args(core_work.core, reader_args);
 
     tt::tt_metal::KernelDescriptor::RTArgList compute_args;
     compute_args.push_back(core_work.chunk_count);
+    compute_args.push_back(sets);
+    compute_args.push_back(set_pages);
     compute_descriptor.emplace_runtime_args(core_work.core, compute_args);
 
     tt::tt_metal::KernelDescriptor::RTArgList writer_args;
@@ -1221,6 +1294,8 @@ struct FlatProgramInputs {
     writer_args.push_back(chunks_per_sample);
     writer_args.push_back(output_pages_per_sample);
     writer_args.push_back(io.left_pad);
+    writer_args.push_back(sets);
+    writer_args.push_back(set_bytes);
     writer_descriptor.emplace_runtime_args(core_work.core, writer_args);
   }
 
@@ -1257,8 +1332,13 @@ try_build_forward_flat_workload(const Lwt1DParams &operation_attributes,
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{input_shape.batch_count})));
   const FlatPlan flat =
-      make_flat_forward_plan(full_plan, Scheme::delay_even, Scheme::delay_odd, sample_cores,
-                             flat_frames_budget(operation_attributes.available_l1_bytes));
+      make_flat_forward_plan(full_plan, Scheme::delay_even, Scheme::delay_odd,
+                             sample_cores * flat_chunks_per_core(
+                                                flat_frame_sets(), false,
+                                                tt::div_up(size_t{input_shape.length}, sample_cores)),
+                             sample_cores,
+                             flat_frames_budget(operation_attributes.available_l1_bytes) /
+                                 flat_frame_sets());
   constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
   TT_FATAL(flat.routes.size() == expected_route_count,
            "Flat DWT planner produced {} routes, but the kernel ABI requires {}",
@@ -1336,8 +1416,14 @@ try_build_inverse_flat_workload(const Ilwt1DParams &operation_attributes,
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{coefficient_shape.batch_count})));
   const FlatPlan flat =
-      make_flat_inverse_plan(full_plan, Scheme::delay_even, Scheme::delay_odd, sample_cores,
-                             flat_frames_budget(operation_attributes.available_l1_bytes));
+      make_flat_inverse_plan(full_plan, Scheme::delay_even, Scheme::delay_odd,
+                             sample_cores * flat_chunks_per_core(
+                                                flat_frame_sets(), true,
+                                                tt::div_up(size_t{operation_attributes.original_length},
+                                                           sample_cores)),
+                             sample_cores,
+                             flat_frames_budget(operation_attributes.available_l1_bytes) /
+                                 flat_frame_sets());
   constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
   TT_FATAL(flat.routes.size() == expected_route_count,
            "Flat IDWT planner produced {} routes, but the kernel ABI requires {}",

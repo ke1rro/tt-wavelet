@@ -220,11 +220,12 @@ struct FrameLayout {
   return plan.output_length > 0;
 }
 
-// Forward (LWT) flat plan. chunk_count is the requested number of chunks per sample; it doubles
-// until the two frames fit in l1_budget_bytes.
+// Forward (LWT) flat plan. chunk_count is the requested number of chunks per sample; it grows in
+// multiples of the request (keeping cores evenly loaded) until the frames fit in l1_budget_bytes.
 [[nodiscard]] inline FlatPlan make_flat_forward_plan(const LiftingForwardPlan &plan,
                                                      const int delay_even, const int delay_odd,
                                                      uint32_t chunk_count,
+                                                     const uint32_t chunk_step_request,
                                                      const uint64_t l1_budget_bytes) {
   using namespace flat_detail;
   const Replay rep = replay(plan, delay_even, delay_odd);
@@ -244,6 +245,7 @@ struct FrameLayout {
   const size_t out_len = plan.output_length;
   const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, size_t{32}));
   chunk_count = static_cast<uint32_t>(std::clamp<size_t>(chunk_count, 1, max_chunks));
+  const uint32_t chunk_step = std::max<uint32_t>(1, chunk_step_request);
 
   for (;;) {
     const size_t chunk_len = tt::round_up(tt::div_up(out_len, size_t{chunk_count}), size_t{32});
@@ -288,7 +290,8 @@ struct FrameLayout {
     const FrameLayout layout = finish_layout(c0, c1, extent, executed, result.routes);
     const bool fits = uint64_t{layout.total} * sizeof(float) <= l1_budget_bytes;
     if (!fits && chunk_count < max_chunks) {
-      chunk_count = static_cast<uint32_t>(std::min<size_t>(max_chunks, size_t{2} * chunk_count));
+      chunk_count = static_cast<uint32_t>(
+          std::min<size_t>(max_chunks, size_t{chunk_count} + chunk_step));
       continue;
     }
     TT_FATAL(fits, "Flat LWT frames need {} bytes/core, exceeding the {}-byte L1 budget",
@@ -343,6 +346,7 @@ struct FrameLayout {
 [[nodiscard]] inline FlatPlan make_flat_inverse_plan(const LiftingInversePlan &inverse_plan,
                                                      const int delay_even, const int delay_odd,
                                                      uint32_t chunk_count,
+                                                     const uint32_t chunk_step_request,
                                                      const uint64_t l1_budget_bytes) {
   using namespace flat_detail;
   const LiftingForwardPlan &plan = inverse_plan.forward_trace;
@@ -362,6 +366,7 @@ struct FrameLayout {
   const size_t out_len = inverse_plan.original_length;
   const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, size_t{64}));
   chunk_count = static_cast<uint32_t>(std::clamp<size_t>(chunk_count, 1, max_chunks));
+  const uint32_t chunk_step = std::max<uint32_t>(1, chunk_step_request);
   // Physical frame of each interval: approximation/detail start in the final even/odd frames;
   // the reconstructed (initial forward) even/odd streams end in X (0) / Y (1).
   const uint32_t approx_phys = rep.final_even_phys;
@@ -408,7 +413,8 @@ struct FrameLayout {
     const FrameLayout layout = finish_layout(c0, c1, extent, executed, result.routes);
     const bool fits = uint64_t{layout.total} * sizeof(float) <= l1_budget_bytes;
     if (!fits && chunk_count < max_chunks) {
-      chunk_count = static_cast<uint32_t>(std::min<size_t>(max_chunks, size_t{2} * chunk_count));
+      chunk_count = static_cast<uint32_t>(
+          std::min<size_t>(max_chunks, size_t{chunk_count} + chunk_step));
       continue;
     }
     TT_FATAL(fits, "Flat ILWT frames need {} bytes/core, exceeding the {}-byte L1 budget",
