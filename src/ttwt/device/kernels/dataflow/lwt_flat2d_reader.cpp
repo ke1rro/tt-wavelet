@@ -348,7 +348,7 @@ void kernel_main() {
     }
 #endif
     if (local < phase0_count) {
-      const uint32_t item = phase0_begin + local;
+      const uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
       if constexpr (inverse) {
         const uint32_t S = geom(cfg::kStrips);
         const uint32_t nyc = geom(cfg::kVerticalChunks);
@@ -367,7 +367,7 @@ void kernel_main() {
         forward_rows(in0, frames, staging, staging_bytes, item);
       }
     } else {
-      const uint32_t item = phase1_begin + (local - phase0_count);
+      const uint32_t item = phase1_begin + (local - phase0_count) * geom(cfg::kItemStride1);
       if constexpr (inverse) {
         inverse_rows(im, frames, item);
       } else {

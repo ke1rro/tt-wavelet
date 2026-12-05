@@ -972,22 +972,29 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
   std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
       mesh_device, active, "2D flat active core count exceeds the worker grid");
   const auto core_set = core_range_set(cores);
-  // Contiguous, balanced item ranges; a pass may have fewer items than cores.
-  const auto partition = [&](const uint32_t items) {
+  // Balanced item sets; a pass may have fewer items than cores. Interleaved (core k runs items
+  // k, k + cores, ...): at any time the cores work on neighbouring rows / strips, so their 64 B
+  // intermediate writes land in the same DRAM rows instead of ~items/cores rows apart.
+  const uint32_t interleave_mask = flat2d_env("TTWT_FLAT2D_INTERLEAVE", 2);  // DIAG: bit = pass
+  const auto partition = [&](const uint32_t items, const uint32_t interleave) {
     std::vector<CoreChunkWork> work;
     const uint32_t count = static_cast<uint32_t>(cores.size());
     uint32_t begin = 0;
     for (uint32_t index = 0; index < count; ++index) {
       const uint32_t n = items / count + (index < items % count ? 1U : 0U);
-      work.push_back(CoreChunkWork{.core = cores[index], .chunk_begin = begin, .chunk_count = n});
+      work.push_back(CoreChunkWork{
+          .core = cores[index], .chunk_begin = interleave != 0 ? index : begin, .chunk_count = n});
       begin += n;
     }
     return work;
   };
+  const auto item_stride = [&](const uint32_t pass) {
+    return (interleave_mask >> pass & 1U) != 0 ? static_cast<uint32_t>(cores.size()) : 1U;
+  };
   // DIAG: TTWT_FLAT2D_SKIP=1/2 drops pass 0/1 work (invalid results; timing only).
   const uint32_t skip_pass = flat2d_env("TTWT_FLAT2D_SKIP", 0);
-  const auto work0 = partition(skip_pass == 1 ? 0U : io.phase0_items);
-  const auto work1 = partition(skip_pass == 2 ? 0U : io.phase1_items);
+  const auto work0 = partition(skip_pass == 1 ? 0U : io.phase0_items, interleave_mask & 1U);
+  const auto work1 = partition(skip_pass == 2 ? 0U : io.phase1_items, interleave_mask & 2U);
 
   auto intermediate =
       wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages, io.im_page_bytes);
@@ -1028,6 +1035,8 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
   writer_compile.push_back(io.im_page_bytes);
 
   std::vector<uint32_t> io_common(io.geometry.begin(), io.geometry.end());
+  io_common[flat2d_config::kItemStride0] = item_stride(0);
+  io_common[flat2d_config::kItemStride1] = item_stride(1);
   io_common.insert(io_common.end(), horizontal.chunk_words.begin(),
                    horizontal.chunk_words.begin() + flat2d_config::kChunkWords);
   io_common.insert(io_common.end(), vertical.chunk_words.begin(), vertical.chunk_words.end());

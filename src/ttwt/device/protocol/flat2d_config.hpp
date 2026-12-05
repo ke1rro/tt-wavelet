@@ -29,6 +29,8 @@ constexpr uint32_t kStrips = 8;            // S: 16-column strips of the x coeff
 constexpr uint32_t kVerticalChunks = 9;    // y chunks per strip
 constexpr uint32_t kRowCount = 10;         // rows of the horizontal pass (H)
 constexpr uint32_t kParityRows = 11;       // forward intermediate rows per parity = ceil(H / 2)
+constexpr uint32_t kItemStride0 = 12;      // pass-0 item stride: core k runs items k, k + stride, ...
+constexpr uint32_t kItemStride1 = 13;      // pass-1 item stride
 constexpr uint32_t kGeometryWords = 16;
 constexpr uint32_t kChunkWords = 16;
 constexpr uint32_t kHorizontalWords = kGeometryWords;                  // one axis chunk

@@ -281,14 +281,14 @@ void kernel_main() {
     } else
 #endif
     if (local < phase0_count) {
-      const uint32_t item = phase0_begin + local;
+      const uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
       if constexpr (inverse) {
         inverse_strip(im, frames, item);
       } else {
         forward_rows(im, frames, item);
       }
     } else {
-      const uint32_t item = phase1_begin + (local - phase0_count);
+      const uint32_t item = phase1_begin + (local - phase0_count) * geom(cfg::kItemStride1);
       if constexpr (inverse) {
         inverse_rows(out0, frames, staging, staging_bytes, item);
       } else {
