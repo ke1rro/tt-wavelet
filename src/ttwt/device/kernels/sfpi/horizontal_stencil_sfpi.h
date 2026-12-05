@@ -214,6 +214,27 @@ inline void _horizontal_stencil_plus_base_narrow(const uint32_t h_packed[K], con
   TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
 }
 
+// Flat-frame variant: each operand is a full 32x32 FP32 DEST tile unpacked from a flat stream,
+// so face row q holds 16 consecutive stream elements and source B is source A advanced by 16
+// elements (B row q == A row q + 1). Each output face reuses the per-face kernel unchanged, with
+// A/B playing the preceding/current source blocks of the narrow-tile layout.
+template <uint8_t K, bool ScaleSource = false, bool ScaleBase = false,
+          uint32_t SourceScalePacked = 0, uint32_t BaseScalePacked = 0>
+inline void _horizontal_stencil_plus_base_flat(const uint32_t h_packed[K], const uint32_t source_a,
+                                               const uint32_t source_b, const uint32_t base) {
+  math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+  _lwt_clear_addr_mod_base_();
+  TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+#pragma GCC unroll 4
+  for (uint32_t face = 0; face < 4; ++face) {
+    _horizontal_stencil_plus_base_face<K, 16, ScaleSource, ScaleBase, SourceScalePacked,
+                                       BaseScalePacked>(
+        h_packed, _lwt_dst_base(source_a, face), _lwt_dst_base(source_b, face),
+        _lwt_dst_base(base, face), _lwt_dst_base(base, face));
+  }
+  TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+}
+
 } // namespace sfpu
 } // namespace ckernel
 
@@ -245,4 +266,13 @@ inline void hstencil_scaled_inputs_plus_base_narrow_tiles(
   MATH((ckernel::sfpu::_horizontal_stencil_plus_base_narrow<K, ScaleSource, ScaleBase,
                                                             SourceScalePacked, BaseScalePacked>(
       h_packed.data(), source0, source1, source2, source3, base0, base1, base2)));
+}
+
+template <uint8_t K, bool ScaleSource = false, bool ScaleBase = false,
+          uint32_t SourceScalePacked = 0, uint32_t BaseScalePacked = 0>
+inline void hstencil_plus_base_flat_tile(std::array<uint32_t, K> h_packed, const uint32_t source_a,
+                                         const uint32_t source_b, const uint32_t base) {
+  MATH((ckernel::sfpu::_horizontal_stencil_plus_base_flat<K, ScaleSource, ScaleBase,
+                                                          SourceScalePacked, BaseScalePacked>(
+      h_packed.data(), source_a, source_b, base)));
 }

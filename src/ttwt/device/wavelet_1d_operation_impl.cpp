@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
+#include <optional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -32,6 +34,7 @@
 #include "ttwt/device/wavelet_program_utils.hpp"
 #include "ttwt/device/wavelet_tensor_validation.hpp"
 #include "ttwt/generated/wavelet_schemes/scheme_dispatch.hpp"
+#include "ttwt/planner/flat_plan.hpp"
 #include "ttwt/planner/inverse_plan.hpp"
 #include "ttwt/planner/l1_accounting.hpp"
 #include "ttwt/planner/policy.hpp"
@@ -58,6 +61,9 @@ constexpr tt::DataFormat kDataFormat = tt::DataFormat::Float32;
 constexpr const char *kLwtReaderKernelPath = "dataflow/lwt_reader.cpp";
 constexpr const char *kLwtWriterKernelPath = "dataflow/lwt_writer.cpp";
 constexpr const char *kLwtComputeKernelPath = "compute/lwt_compute.cpp";
+constexpr const char *kLwtFlatReaderKernelPath = "dataflow/lwt_flat_reader.cpp";
+constexpr const char *kLwtFlatWriterKernelPath = "dataflow/lwt_flat_writer.cpp";
+constexpr const char *kLwtFlatComputeKernelPath = "compute/lwt_flat_compute.cpp";
 
 constexpr uint32_t kSrcTile0Cb = tt::CBIndex::c_0;
 constexpr uint32_t kSrcTile1Cb = tt::CBIndex::c_1;
@@ -1031,11 +1037,370 @@ make_inverse_execution_plan(tt::tt_metal::distributed::MeshDevice &mesh_device,
   return plan;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Flat-frame 1D path (Blackhole). See planner/flat_plan.hpp and kernels/compute/lwt_flat_compute.
+// ---------------------------------------------------------------------------------------------
+
+constexpr uint32_t kFlatFramesCb = tt::CBIndex::c_0;
+constexpr uint32_t kFlatReadyCb = tt::CBIndex::c_1;
+constexpr uint32_t kFlatRouteCb = tt::CBIndex::c_2;
+constexpr uint32_t kFlatDoneCb = tt::CBIndex::c_3;
+constexpr uint32_t kFlatFreeCb = tt::CBIndex::c_4;
+constexpr uint32_t kFlatStagingCb = tt::CBIndex::c_5;
+constexpr uint32_t kFlatReaderConfigCb = tt::CBIndex::c_6;
+constexpr uint32_t kFlatWriterConfigCb = tt::CBIndex::c_7;
+constexpr uint32_t kFlatInputCacheCb = tt::CBIndex::c_8;
+constexpr uint32_t kFlatInterleaveCb = tt::CBIndex::c_9;
+constexpr uint32_t kFlatStagingBytes = 16U * 1024U + 256U;
+constexpr uint32_t kFlatReservedL1Bytes = 64U * 1024U;
+
+[[nodiscard]] bool flat_1d_enabled(const tt::ARCH architecture) {
+  if (architecture != tt::ARCH::BLACKHOLE) {
+    return false;
+  }
+  const char *disable = std::getenv("TTWT_DISABLE_FLAT_1D");
+  return disable == nullptr || disable[0] == '\0' || disable[0] == '0';
+}
+
+[[nodiscard]] uint64_t flat_frames_budget(const uint32_t available_l1_bytes) {
+  TT_FATAL(available_l1_bytes > kFlatReservedL1Bytes + 64U * 1024U,
+           "Flat 1D path needs more free L1 than the {} bytes available", available_l1_bytes);
+  return uint64_t{available_l1_bytes} - kFlatReservedL1Bytes;
+}
+
+struct FlatProgramInputs {
+  const tt::tt_metal::Buffer *input0{};
+  const tt::tt_metal::Buffer *input1{};
+  uint32_t input1_or_length{0};
+  uint32_t input_length_or_left_pad{0};
+  tt::tt_metal::Buffer *output0{};
+  tt::tt_metal::Buffer *output1{};
+  uint32_t left_pad{0};
+  uint32_t boundary_mode{0};
+  bool inverse{false};
+  const char *scheme_header{};
+  const char *scheme_type{};
+};
+
+[[nodiscard]] tt::tt_metal::ProgramDescriptor create_flat_program_descriptor(
+    const tt::tt_metal::CoreRangeSet &cores, const FlatProgramInputs &io, const FlatPlan &flat,
+    tt::tt_metal::Buffer *chunk_config, const std::vector<CoreChunkWork> &work,
+    const uint32_t chunks_per_sample, const uint32_t input_pages_per_sample,
+    const uint32_t output_pages_per_sample, const uint32_t l1_alignment_bytes) {
+  tt::tt_metal::ProgramDescriptor descriptor;
+  add_circular_buffer(descriptor, cores, kFlatFramesCb,
+                      flat.total_datums / flat_protocol::kPageElements,
+                      flat_protocol::kPageElements * sizeof(float));
+  for (const uint32_t cb : {kFlatReadyCb, kFlatRouteCb, kFlatDoneCb, kFlatFreeCb}) {
+    add_circular_buffer(descriptor, cores, cb, 1, l1_alignment_bytes);
+  }
+  add_circular_buffer(descriptor, cores, kFlatStagingCb, 1, kFlatStagingBytes);
+  add_circular_buffer(descriptor, cores, kFlatReaderConfigCb, 1,
+                      device_protocol::kLwtChunkConfigPageBytes);
+  add_circular_buffer(descriptor, cores, kFlatWriterConfigCb, 1,
+                      device_protocol::kLwtChunkConfigPageBytes);
+  add_circular_buffer(descriptor, cores, kFlatInputCacheCb, device_protocol::kLwtCacheStickCount,
+                      device_protocol::kStickBytes);
+  const uint32_t interleave_sticks = io.inverse ? kIlwtInterleaveBatchSticks : 1U;
+  add_circular_buffer(descriptor, cores, kFlatInterleaveCb, interleave_sticks,
+                      device_protocol::kStickBytes);
+
+  std::vector<uint32_t> reader_compile_args = {
+      kFlatReaderConfigCb,
+      kFlatInputCacheCb,
+      kFlatReadyCb,
+      kFlatFreeCb,
+      kFlatFramesCb,
+      kFlatStagingCb,
+      kFlatStagingBytes,
+      static_cast<uint32_t>(io.inverse),
+      io.boundary_mode,
+      io.input0->page_size(),
+  };
+  tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(reader_compile_args);
+  tt::tt_metal::TensorAccessorArgs(*io.input0).append_to(reader_compile_args);
+  tt::tt_metal::TensorAccessorArgs(*io.input1).append_to(reader_compile_args);
+
+  std::vector<uint32_t> writer_compile_args = {
+      kFlatWriterConfigCb,
+      kFlatDoneCb,
+      kFlatFreeCb,
+      kFlatFramesCb,
+      kFlatInterleaveCb,
+      io.output0->page_size(),
+      interleave_sticks,
+      static_cast<uint32_t>(io.inverse),
+  };
+  tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(writer_compile_args);
+  tt::tt_metal::TensorAccessorArgs(*io.output0).append_to(writer_compile_args);
+
+  std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
+      NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+  unpack_to_dest_mode[kFlatFramesCb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+
+  tt::tt_metal::KernelDescriptor reader_descriptor;
+  reader_descriptor.kernel_source =
+      ttwt::detail::runtime_resources::kernel_path(kLwtFlatReaderKernelPath);
+  reader_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(reader_descriptor);
+  reader_descriptor.core_ranges = cores;
+  reader_descriptor.compile_time_args = std::move(reader_compile_args);
+  reader_descriptor.config = tt::tt_metal::ReaderConfigDescriptor{};
+
+  tt::tt_metal::KernelDescriptor writer_descriptor;
+  writer_descriptor.kernel_source =
+      ttwt::detail::runtime_resources::kernel_path(kLwtFlatWriterKernelPath);
+  writer_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(writer_descriptor);
+  writer_descriptor.core_ranges = cores;
+  writer_descriptor.compile_time_args = std::move(writer_compile_args);
+  writer_descriptor.config = tt::tt_metal::WriterConfigDescriptor{};
+
+  tt::tt_metal::KernelDescriptor compute_descriptor;
+  compute_descriptor.kernel_source =
+      ttwt::detail::runtime_resources::kernel_path(kLwtFlatComputeKernelPath);
+  compute_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  compute_descriptor.core_ranges = cores;
+  compute_descriptor.compile_time_args = {kFlatFramesCb, kFlatReadyCb, kFlatRouteCb, kFlatDoneCb};
+  if (io.inverse) {
+    compute_descriptor.defines = {
+        {"ILWT_SCHEME_HEADER", ttwt::detail::runtime_resources::scheme_header(io.scheme_header)},
+        {"ILWT_SCHEME_TYPE", io.scheme_type},
+        {"ILWT_INLINE_INVERSE_SCALE", "1"},
+    };
+  } else {
+    compute_descriptor.defines = {
+        {"LWT_SCHEME_HEADER", ttwt::detail::runtime_resources::scheme_header(io.scheme_header)},
+        {"LWT_SCHEME_TYPE", io.scheme_type},
+        {"LWT_INLINE_TERMINAL_SCALE", "1"},
+    };
+  }
+  add_runtime_resource_include_path(compute_descriptor);
+  compute_descriptor.config = tt::tt_metal::ComputeConfigDescriptor{
+      .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+      .fp32_dest_acc_en = true,
+      .unpack_to_dest_mode = unpack_to_dest_mode,
+  };
+  std::vector<uint32_t> common_args;
+  common_args.reserve(1 + 2 * flat.routes.size());
+  common_args.push_back(flat.block_count);
+  for (const auto &route : flat.routes) {
+    common_args.push_back(route.base_page0);
+    common_args.push_back(route.source_datum0);
+  }
+  TT_FATAL(common_args.size() + 1 + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
+           "Flat 1D compute route table exceeds the Tensix runtime-argument limit");
+  compute_descriptor.common_runtime_args = std::move(common_args);
+
+  for (const auto &core_work : work) {
+    tt::tt_metal::KernelDescriptor::RTArgList reader_args;
+    reader_args.push_back(const_cast<tt::tt_metal::Buffer *>(io.input0));
+    if (io.inverse) {
+      reader_args.push_back(const_cast<tt::tt_metal::Buffer *>(io.input1));
+    } else {
+      reader_args.push_back(io.input1_or_length);
+    }
+    reader_args.push_back(io.input_length_or_left_pad);
+    reader_args.push_back(chunk_config);
+    reader_args.push_back(core_work.chunk_begin);
+    reader_args.push_back(core_work.chunk_count);
+    reader_args.push_back(chunks_per_sample);
+    reader_args.push_back(input_pages_per_sample);
+    reader_descriptor.emplace_runtime_args(core_work.core, reader_args);
+
+    tt::tt_metal::KernelDescriptor::RTArgList compute_args;
+    compute_args.push_back(core_work.chunk_count);
+    compute_descriptor.emplace_runtime_args(core_work.core, compute_args);
+
+    tt::tt_metal::KernelDescriptor::RTArgList writer_args;
+    writer_args.push_back(chunk_config);
+    writer_args.push_back(core_work.chunk_begin);
+    writer_args.push_back(core_work.chunk_count);
+    writer_args.push_back(io.output0);
+    writer_args.push_back(io.output1 != nullptr ? io.output1 : io.output0);
+    writer_args.push_back(chunks_per_sample);
+    writer_args.push_back(output_pages_per_sample);
+    writer_args.push_back(io.left_pad);
+    writer_descriptor.emplace_runtime_args(core_work.core, writer_args);
+  }
+
+  descriptor.kernels.push_back(std::move(reader_descriptor));
+  descriptor.kernels.push_back(std::move(compute_descriptor));
+  descriptor.kernels.push_back(std::move(writer_descriptor));
+  return descriptor;
+}
+
+template <typename Scheme>
+[[nodiscard]] std::optional<tt::tt_metal::WorkloadDescriptor>
+try_build_forward_flat_workload(const Lwt1DParams &operation_attributes,
+                                const Lwt1DInputs &tensor_args,
+                                std::tuple<ttnn::Tensor, ttnn::Tensor> &tensor_return_value,
+                                const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  auto &mesh_device = *tensor_args.input.device();
+  if (!flat_1d_enabled(mesh_device.arch())) {
+    return std::nullopt;
+  }
+  const auto &input_buffer = *tensor_args.input.buffer();
+  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const SignalBuffer input{
+      .length = input_shape.length,
+      .stick_width = kStickWidth,
+      .element_size_bytes = sizeof(float),
+  };
+  const LiftingForwardPlan full_plan =
+      make_forward_lifting_plan<Scheme>(input, operation_attributes.boundary_mode);
+  if (!flat_plan_supported(full_plan)) {
+    return std::nullopt;
+  }
+  const uint32_t worker_cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "LWT requires at least one hardware worker core");
+  const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
+      1, tt::div_up(static_cast<size_t>(worker_cores), size_t{input_shape.batch_count})));
+  const FlatPlan flat =
+      make_flat_forward_plan(full_plan, Scheme::delay_even, Scheme::delay_odd, sample_cores,
+                             flat_frames_budget(operation_attributes.available_l1_bytes));
+  constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
+  TT_FATAL(flat.routes.size() == expected_route_count,
+           "Flat DWT planner produced {} routes, but the kernel ABI requires {}",
+           flat.routes.size(), expected_route_count);
+
+  tt::tt_metal::WorkloadDescriptor workload;
+  const uint32_t chunks_per_sample = flat.chunk_count;
+  const uint32_t total_work_items = checked_u32(
+      static_cast<size_t>(chunks_per_sample) * input_shape.batch_count, "LWT total work items");
+  std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
+      mesh_device, std::min(worker_cores, total_work_items),
+      "LWT active core count exceeds the worker grid");
+  auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
+      mesh_device, flat.chunk_count, device_protocol::kLwtChunkConfigPageBytes, flat.chunk_words,
+      workload, "Wavelet metadata payload");
+  const std::vector<CoreChunkWork> work =
+      wavelet_program_utils::partition_chunk_work(cores, total_work_items, "LWT");
+  log_debug(tt::LogOp,
+            "ttwt::dwt flat: B={}, chunks_per_sample={}, cores={}, frame={}, blocks={}, "
+            "frames_bytes={}, routes={}, scheme={}",
+            input_shape.batch_count, chunks_per_sample, cores.size(), flat.frame_elements,
+            flat.block_count, flat.frames_bytes(), flat.routes.size(), Scheme::name);
+  const FlatProgramInputs io{
+      .input0 = &input_buffer,
+      .input1 = &input_buffer,
+      .input1_or_length = checked_u32(full_plan.preprocess_layout.input.length, "LWT input length"),
+      .input_length_or_left_pad = full_plan.preprocess_layout.pad_config.left,
+      .output0 = std::get<0>(tensor_return_value).buffer(),
+      .output1 = std::get<1>(tensor_return_value).buffer(),
+      .left_pad = full_plan.preprocess_layout.pad_config.left,
+      .boundary_mode = static_cast<uint32_t>(operation_attributes.boundary_mode),
+      .inverse = false,
+      .scheme_header = Scheme::compute_scheme_header,
+      .scheme_type = Scheme::compute_scheme_type,
+  };
+  const uint32_t input_pages_per_sample =
+      pages_per_batch_item(tensor_args.input, input_shape.batch_count, "LWT input");
+  const uint32_t output_pages_per_sample = pages_per_batch_item(
+      std::get<0>(tensor_return_value), input_shape.batch_count, "LWT approximation output");
+  const uint32_t l1_alignment_bytes =
+      mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
+  auto descriptor = create_flat_program_descriptor(
+      core_range_set(cores), io, flat, chunk_config->get_backing_buffer(), work,
+      chunks_per_sample, input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
+  ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
+                                         static_cast<uint32_t>(tensor_coords.ranges().size())};
+  wavelet_program_utils::append_program_to_mesh_ranges(
+      workload, std::move(descriptor), tensor_coords,
+      "Wavelet workload has no mesh coordinate range");
+  return workload;
+}
+
+template <typename Scheme>
+[[nodiscard]] std::optional<tt::tt_metal::WorkloadDescriptor>
+try_build_inverse_flat_workload(const Ilwt1DParams &operation_attributes,
+                                const Ilwt1DInputs &tensor_args, ttnn::Tensor &tensor_return_value,
+                                const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  auto &mesh_device = *tensor_args.approximation.device();
+  if (!flat_1d_enabled(mesh_device.arch())) {
+    return std::nullopt;
+  }
+  using InverseScheme = typename Scheme::inverse;
+  const auto &approximation_buffer = *tensor_args.approximation.buffer();
+  const auto &detail_buffer = *tensor_args.detail.buffer();
+  const Logical1DShape coefficient_shape =
+      logical_1d_shape(tensor_args.approximation, "IDWT approximation");
+  const LiftingInversePlan full_plan = make_inverse_lifting_plan<Scheme>(
+      operation_attributes.original_length, coefficient_shape.length,
+      operation_attributes.boundary_mode);
+  if (!flat_plan_supported(full_plan.forward_trace)) {
+    return std::nullopt;
+  }
+  const uint32_t worker_cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "LWT requires at least one hardware worker core");
+  const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
+      1, tt::div_up(static_cast<size_t>(worker_cores), size_t{coefficient_shape.batch_count})));
+  const FlatPlan flat =
+      make_flat_inverse_plan(full_plan, Scheme::delay_even, Scheme::delay_odd, sample_cores,
+                             flat_frames_budget(operation_attributes.available_l1_bytes));
+  constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
+  TT_FATAL(flat.routes.size() == expected_route_count,
+           "Flat IDWT planner produced {} routes, but the kernel ABI requires {}",
+           flat.routes.size(), expected_route_count);
+
+  tt::tt_metal::WorkloadDescriptor workload;
+  const uint32_t chunks_per_sample = flat.chunk_count;
+  const uint32_t total_work_items =
+      checked_u32(static_cast<size_t>(chunks_per_sample) * coefficient_shape.batch_count,
+                  "ILWT total work items");
+  std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
+      mesh_device, std::min(worker_cores, total_work_items),
+      "ILWT active core count exceeds the worker grid");
+  auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
+      mesh_device, flat.chunk_count, device_protocol::kLwtChunkConfigPageBytes, flat.chunk_words,
+      workload, "Wavelet metadata payload");
+  const std::vector<CoreChunkWork> work =
+      wavelet_program_utils::partition_chunk_work(cores, total_work_items, "ILWT");
+  log_debug(tt::LogOp,
+            "ttwt::idwt flat: B={}, chunks_per_sample={}, cores={}, frame={}, blocks={}, "
+            "frames_bytes={}, routes={}, scheme={}",
+            coefficient_shape.batch_count, chunks_per_sample, cores.size(), flat.frame_elements,
+            flat.block_count, flat.frames_bytes(), flat.routes.size(), InverseScheme::name);
+  const FlatProgramInputs io{
+      .input0 = &approximation_buffer,
+      .input1 = &detail_buffer,
+      .input1_or_length = 0,
+      .input_length_or_left_pad =
+          checked_u32(full_plan.coefficient_length, "ILWT coefficient length"),
+      .output0 = tensor_return_value.buffer(),
+      .output1 = nullptr,
+      .left_pad = full_plan.forward_trace.preprocess_layout.pad_config.left,
+      .boundary_mode = static_cast<uint32_t>(BoundaryMode::kSymmetric),
+      .inverse = true,
+      .scheme_header = InverseScheme::compute_scheme_header,
+      .scheme_type = InverseScheme::compute_scheme_type,
+  };
+  const uint32_t input_pages_per_sample = pages_per_batch_item(
+      tensor_args.approximation, coefficient_shape.batch_count, "ILWT approximation");
+  const uint32_t output_pages_per_sample =
+      pages_per_batch_item(tensor_return_value, coefficient_shape.batch_count, "ILWT output");
+  const uint32_t l1_alignment_bytes =
+      mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
+  auto descriptor = create_flat_program_descriptor(
+      core_range_set(cores), io, flat, chunk_config->get_backing_buffer(), work,
+      chunks_per_sample, input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
+  ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
+                                         static_cast<uint32_t>(tensor_coords.ranges().size())};
+  wavelet_program_utils::append_program_to_mesh_ranges(
+      workload, std::move(descriptor), tensor_coords,
+      "Wavelet workload has no mesh coordinate range");
+  return workload;
+}
+
 template <typename Scheme>
 [[nodiscard]] tt::tt_metal::WorkloadDescriptor
 build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInputs &tensor_args,
                        std::tuple<ttnn::Tensor, ttnn::Tensor> &tensor_return_value,
                        const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  if (auto flat = try_build_forward_flat_workload<Scheme>(operation_attributes, tensor_args,
+                                                          tensor_return_value, tensor_coords)) {
+    return std::move(*flat);
+  }
   auto &mesh_device = *tensor_args.input.device();
   const auto &input_buffer = *tensor_args.input.buffer();
   const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
@@ -1141,6 +1506,10 @@ template <typename Scheme>
 build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInputs &tensor_args,
                        ttnn::Tensor &tensor_return_value,
                        const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  if (auto flat = try_build_inverse_flat_workload<Scheme>(operation_attributes, tensor_args,
+                                                          tensor_return_value, tensor_coords)) {
+    return std::move(*flat);
+  }
   auto &mesh_device = *tensor_args.approximation.device();
   const auto &approximation_buffer = *tensor_args.approximation.buffer();
   const auto &detail_buffer = *tensor_args.detail.buffer();

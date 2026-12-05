@@ -6,8 +6,11 @@ set(TT_WAVELET_RUNTIME_FILES
     common/storage_contract.hpp
     device/kernels/compute/lwt_2d_compute.cpp
     device/kernels/compute/lwt_compute.cpp
+    device/kernels/compute/lwt_flat_compute.cpp
     device/kernels/dataflow/lwt_2d_reader.cpp
     device/kernels/dataflow/lwt_2d_writer.cpp
+    device/kernels/dataflow/lwt_flat_reader.cpp
+    device/kernels/dataflow/lwt_flat_writer.cpp
     device/kernels/dataflow/lwt_reader.cpp
     device/kernels/dataflow/lwt_writer.cpp
     device/kernels/primitives/blackhole/llk_math_unary_datacopy_32x16_api.h
