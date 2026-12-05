@@ -214,9 +214,10 @@ __attribute__((noinline)) void flat_route_end(const FlatTokens &tokens, const bo
 //   PACK   --kSemHalfFree-->  UNPACK  (half packed and cleared; starts at 2)
 //   UNPACK --kSemUnpacked-->  MATH    (every tile of the block is in DEST)
 // Each DEST half is held by one client at a time (Dst.md), and a block's tiles never cross a
-// half (K + 1 <= 4 FP32 tiles). As in the LLK, MATH re-validates every unpacked face with
-// ZEROACC Revert once the unpack is done, since a ZEROACC (the packer clearing the other half)
-// in the same cycle as an unpack write drops that write's DstRowValid update on Blackhole.
+// half (K + 1 <= 4 FP32 tiles). On Blackhole a ZEROACC in the same cycle as an unpack write drops
+// that write's DstRowValid update, so the packer releases halves without the LLK's ZEROACC (each
+// block rewrites all of its tiles); MATH re-validates (ZEROACC Revert) only the first block of a
+// route, which a standard route's release may still race.
 // The two semaphores are the LLK's FPU_SFPU / UNPACK_MATH_DONE, used only by experimental ops.
 constexpr uint32_t kSemHalfFree = ckernel::semaphore::FPU_SFPU;
 constexpr uint32_t kSemUnpacked = ckernel::semaphore::UNPACK_MATH_DONE;
@@ -262,7 +263,9 @@ ALWI void flat_unpack_dest_tile(const uint32_t l1_address, const uint32_t dest_a
                 ckernel::semaphore::t6_sem(kSemHalfFree), p_stall::STALL_ON_ZERO);
     TTI_SEMGET(ckernel::semaphore::t6_sem(kSemHalfFree));
   }
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 65536))
   ckernel::ckernel_template::run();
+#endif
   ckernel::t6_semaphore_get(ckernel::semaphore::UNPACK_SYNC);
   ckernel::unpacker::switch_config_context(unp_cfg_context);
 }
@@ -317,11 +320,16 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
     TTI_SEMWAIT(p_stall::STALL_SYNC, ckernel::semaphore::t6_sem(kSemUnpacked),
                 p_stall::STALL_ON_ZERO);
     TTI_SEMGET(ckernel::semaphore::t6_sem(kSemUnpacked));
+    if (block == 0) {
+      // Only a standard route before this one (LLK release ZEROACC) can race the first unpack.
 #pragma GCC unroll 0
-    for (uint32_t face = 0; face < 4U * (K + 1U); ++face) {
-      TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      for (uint32_t face = 0; face < 4U * (K + 1U); ++face) {
+        TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      }
     }
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 8))
     flat_taps_tile<K>(h_coeffs);
+#endif
     if constexpr (PostScalePacked != 0) {
       scale_tile(kDstBase, PostScalePacked);
     }
@@ -331,11 +339,16 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
   uint32_t base_page = base_page0;
   for (uint32_t block = 0; block < block_count; ++block) {
     tile_regs_wait();
+#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 131072))
     pack_tile<true>(kDstBase, cb_frames, base_page);
-    tile_regs_release();
-    // The release cleared the half with a ZEROACC: let it finish before the unpacker refills.
-    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::MATH);
+#endif
+    // tile_regs_release() without its ZEROACC: every block rewrites all of its DEST tiles, and
+    // with no ZEROACC in flight no unpack write can lose its DstRowValid update.
+    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::PACK);
+    TTI_SEMGET(ckernel::semaphore::t6_sem(ckernel::semaphore::MATH_PACK));
     TTI_SEMPOST(ckernel::semaphore::t6_sem(kSemHalfFree));
+    ckernel::packer::flip_packer_dest_offset_id();
+    ckernel::packer::select_packer_dest_registers<DST_SYNC_MODE>();
     base_page += kBlockPages;
   }
 #endif
