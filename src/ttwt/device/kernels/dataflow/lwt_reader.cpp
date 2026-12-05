@@ -240,7 +240,8 @@ ALWI void initialize_lwt_streams(const InputAccessor &input, const uint32_t even
                                  const uint32_t input_length, const uint32_t left_pad,
                                  const uint32_t even_begin, const uint32_t even_length,
                                  const uint32_t odd_begin, const uint32_t odd_length,
-                                 const uint32_t input_page, const uint32_t input_page_size) {
+                                 const uint32_t input_page, const uint32_t input_page_size,
+                                 const uint32_t staging_capacity_bytes) {
   ttwt::operations::wavelet::kernels::primitives::StickReadCache input_cache{
       cb_input_cache,
       ttwt::operations::wavelet::device_protocol::kStickBytes,
@@ -263,7 +264,92 @@ ALWI void initialize_lwt_streams(const InputAccessor &input, const uint32_t even
   const uint32_t odd_end = odd_begin + odd_length;
   const uint32_t split_begin = even_begin < odd_begin ? even_begin : odd_begin;
   const uint32_t split_end = even_end > odd_end ? even_end : odd_end;
-  for (uint32_t split_index = split_begin; split_index < split_end; ++split_index) {
+  // Fast interior path (tile-native workspace): bulk 64-byte-aligned DRAM reads into the free
+  // workspace slot, de-interleave into 16-element physically contiguous runs (coalesced stores).
+  uint32_t loop_begin = split_begin;
+  uint32_t fast_begin = split_end, fast_end = split_end;
+  if constexpr (true) {
+    const uint32_t s_lo = (left_pad + 1U) / 2U;
+    const uint32_t s_hi = (left_pad + input_length) / 2U;
+    uint32_t f0 = even_begin > odd_begin ? even_begin : odd_begin;
+    f0 = f0 > s_lo ? f0 : s_lo;
+    uint32_t f1 = even_end < odd_end ? even_end : odd_end;
+    f1 = f1 < s_hi ? f1 : s_hi;
+    // The bulk path reads contiguous byte ranges from one input page, so it requires the
+    // single-page row-major input layout ([W] or [B,1,1,W]).
+    const bool single_page_input = input_page_size / sizeof(float) >= input_length;
+    if (single_page_input && f1 > f0 + 64U && staging_capacity_bytes >= 64U * sizeof(float)) {
+      fast_begin = f0;
+      fast_end = f1;
+    }
+  }
+  for (uint32_t split_index = loop_begin; split_index < split_end; ++split_index) {
+    if (split_index == fast_begin) {
+      const uint32_t cbs[3] = {CircularBuffer(get_compile_time_arg_val(12)).get_write_ptr(),
+                               CircularBuffer(get_compile_time_arg_val(13)).get_write_ptr(),
+                               CircularBuffer(get_compile_time_arg_val(14)).get_write_ptr()};
+      const uint32_t staging = cbs[0] != even_addr && cbs[0] != odd_addr
+                                   ? cbs[0]
+                                   : (cbs[1] != even_addr && cbs[1] != odd_addr ? cbs[1] : cbs[2]);
+      const auto *stage = reinterpret_cast<const float *>(staging);
+      auto *even_out = const_cast<float *>(even_dst);
+      auto *odd_out = const_cast<float *>(odd_dst);
+      Noc noc;
+      // The staging slot holds `words` floats: the aligned skip (< 16) plus 2*pairs samples,
+      // rounded up to a whole 64-byte DRAM burst. Bound pieces by the free slot capacity.
+      constexpr uint32_t kMaxPiecePairs = 2048U - 16U;
+      const uint32_t capacity_pairs = (staging_capacity_bytes / sizeof(float) - 32U) / 2U;
+      const uint32_t kPiecePairs = capacity_pairs < kMaxPiecePairs ? capacity_pairs : kMaxPiecePairs;
+      uint32_t split = fast_begin;
+      uint32_t even_logical = fast_begin - even_begin;
+      uint32_t odd_logical = fast_begin - odd_begin;
+      while (split < fast_end) {
+        const uint32_t pairs = fast_end - split < kPiecePairs ? fast_end - split : kPiecePairs;
+        const uint32_t sample = 2U * split - left_pad;
+        const uint32_t aligned = sample & ~15U;
+        const uint32_t skip = sample - aligned;
+        const uint32_t words = (skip + 2U * pairs + 15U) & ~15U;
+        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+            input, CoreLocalMem<uint32_t>(staging), words * sizeof(float),
+            {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
+        noc.async_read_barrier();
+        for (uint32_t parity = 0; parity < 2; ++parity) {
+          float *out = parity == 0 ? even_out : odd_out;
+          uint32_t logical = parity == 0 ? even_logical : odd_logical;
+          const float *in = stage + skip + parity;
+          uint32_t k = 0;
+          while (k < pairs && (logical % 16U) != 0U) {
+            out[ttwt::operations::wavelet::kernels::primitives::workspace_physical_index<TileNative>(logical)] = in[2U * k];
+            ++logical; ++k;
+          }
+          while (pairs - k >= 16U) {
+            float *run = out + ttwt::operations::wavelet::kernels::primitives::workspace_physical_index<TileNative>(logical);
+            const float *pair = in + 2U * k;
+#pragma GCC unroll 16
+            for (uint32_t j = 0; j < 16U; ++j) {
+              run[j] = pair[2U * j];
+            }
+            logical += 16U; k += 16U;
+          }
+          while (k < pairs) {
+            out[ttwt::operations::wavelet::kernels::primitives::workspace_physical_index<TileNative>(logical)] = in[2U * k];
+            ++logical; ++k;
+          }
+        }
+        even_logical += pairs;
+        odd_logical += pairs;
+        split += pairs;
+      }
+      if constexpr (TileNative) {
+        even_cursor = WorkspaceIndexCursor(fast_end - even_begin);
+        odd_cursor = WorkspaceIndexCursor(fast_end - odd_begin);
+      } else {
+        even_written = fast_end - even_begin;
+        odd_written = fast_end - odd_begin;
+      }
+      split_index = fast_end - 1U;  // loop increment resumes at fast_end
+      continue;
+    }
     if (split_index >= even_begin && split_index < even_end) {
       const uint32_t padded_index = 2U * split_index;
       const float value =
@@ -294,10 +380,11 @@ ALWI void initialize_lwt_streams(const InputAccessor &input, const uint32_t even
 }
 
 template <bool TileNative, typename InputAccessor>
-ALWI void initialize_inverse_stream(const InputAccessor &input, const uint32_t input_length,
+ALWI void initialize_inverse_stream(const uint32_t staging_addr, const InputAccessor &input, const uint32_t input_length,
                                     const uint32_t input_begin, const uint32_t output_addr,
                                     const uint32_t output_length, const uint32_t cb_input_cache,
-                                    const uint32_t input_page, const uint32_t input_page_size) {
+                                    const uint32_t input_page, const uint32_t input_page_size,
+                                    const uint32_t staging_capacity_bytes) {
   ttwt::operations::wavelet::kernels::primitives::StickReadCache input_cache{
       cb_input_cache,
       ttwt::operations::wavelet::device_protocol::kStickBytes,
@@ -310,6 +397,63 @@ ALWI void initialize_inverse_stream(const InputAccessor &input, const uint32_t i
       false,
       input_page_size};
   auto *output = reinterpret_cast<volatile tt_l1_ptr float *>(output_addr);
+  if (staging_capacity_bytes >= 128U * sizeof(float)) {
+    // Fast path: bulk DRAM reads (single-page row: 64 B aligned bursts; stick-native: all sticks
+    // in flight) into the free slot, then 16-element physically contiguous runs.
+    constexpr uint32_t kStick = ttwt::operations::wavelet::device_protocol::kStickBytes;
+    // Stick-native pieces read ceil((skip + n) / 32) whole sticks (< n + 64 floats); single-page
+    // pieces read n + skip rounded up to 16 floats. Bound both by the free slot capacity.
+    constexpr uint32_t kMaxPiece = 4096U - 64U;
+    const uint32_t capacity_piece = staging_capacity_bytes / sizeof(float) - 64U;
+    const uint32_t kPiece = capacity_piece < kMaxPiece ? capacity_piece : kMaxPiece;
+    const auto *stage = reinterpret_cast<const float *>(staging_addr);
+    auto *out = const_cast<float *>(output);
+    Noc noc;
+    uint32_t index = 0;
+    while (index < output_length) {
+      const uint32_t n = output_length - index < kPiece ? output_length - index : kPiece;
+      const uint32_t first = input_begin + index;
+      uint32_t skip;
+      if (input_page_size == kStick) {
+        const uint32_t first_stick = first / 32U, last_stick = (first + n + 31U) / 32U;
+        skip = first % 32U;
+        for (uint32_t s = first_stick; s < last_stick; ++s) {
+          noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+              input, CoreLocalMem<uint32_t>(staging_addr + (s - first_stick) * kStick), kStick,
+              {.page_id = input_page + s, .offset_bytes = 0}, {});
+        }
+      } else {
+        const uint32_t aligned = first & ~15U;
+        skip = first - aligned;
+        const uint32_t words = (skip + n + 15U) & ~15U;
+        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+            input, CoreLocalMem<uint32_t>(staging_addr), words * sizeof(float),
+            {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
+      }
+      noc.async_read_barrier();
+      const float *in = stage + skip;
+      uint32_t logical = index, k = 0;
+      while (k < n && (logical % 16U) != 0U) {
+        out[ttwt::operations::wavelet::kernels::primitives::workspace_physical_index<TileNative>(logical)] = in[k];
+        ++logical; ++k;
+      }
+      while (n - k >= 16U) {
+        float *run = out + ttwt::operations::wavelet::kernels::primitives::workspace_physical_index<TileNative>(logical);
+#pragma GCC unroll 16
+        for (uint32_t j = 0; j < 16U; ++j) {
+          run[j] = in[k + j];
+        }
+        logical += 16U; k += 16U;
+      }
+      while (k < n) {
+        out[ttwt::operations::wavelet::kernels::primitives::workspace_physical_index<TileNative>(logical)] = in[k];
+        ++logical; ++k;
+      }
+      index += n;
+    }
+    ttwt::operations::wavelet::kernels::primitives::release_cache(input_cache);
+    return;
+  }
   WorkspaceIndexCursor cursor(0);
   for (uint32_t index = 0; index < output_length; ++index) {
     const float value = ttwt::operations::wavelet::kernels::primitives::read_source_value(
@@ -721,12 +865,19 @@ void kernel_main() {
       const uint32_t detail_length =
           chunk[config_word_index(LwtChunkConfigWord::kIlwtDetailLength)];
       config_buffer.pop_front(1);
+      const uint32_t staging_addr =
+          workspace_a_addr != initial_even_addr && workspace_a_addr != initial_odd_addr
+              ? workspace_a_addr
+              : (workspace_b_addr != initial_even_addr && workspace_b_addr != initial_odd_addr
+                     ? workspace_b_addr
+                     : workspace_scratch_addr);
       initialize_inverse_stream<tile_native_workspace>(
-          input0, coefficient_length, approximation_begin, initial_even_addr, approximation_length,
-          cb_input_cache, input_page, input_page_size);
-      initialize_inverse_stream<tile_native_workspace>(input1, coefficient_length, detail_begin,
+          staging_addr, input0, coefficient_length, approximation_begin, initial_even_addr, approximation_length,
+          cb_input_cache, input_page, input_page_size, tile_mirror_offset);
+      initialize_inverse_stream<tile_native_workspace>(staging_addr, input1, coefficient_length, detail_begin,
                                                        initial_odd_addr, detail_length,
-                                                       cb_input_cache, input_page, input_page_size);
+                                                       cb_input_cache, input_page, input_page_size,
+                                                       tile_mirror_offset);
     } else {
       const uint32_t input_length = input1_or_length;
       const uint32_t left_pad = input_length_or_left_pad;
@@ -742,7 +893,7 @@ void kernel_main() {
       initialize_lwt_streams<boundary_mode, tile_native_workspace>(
           input0, initial_even_addr, initial_odd_addr, cb_input_cache, input_length, left_pad,
           initial_even_begin, initial_even_length, initial_odd_begin, initial_odd_length,
-          input_page, input_page_size);
+          input_page, input_page_size, tile_mirror_offset);
     }
 
     for (uint32_t route_index = 0; route_index < route_count; ++route_index) {
