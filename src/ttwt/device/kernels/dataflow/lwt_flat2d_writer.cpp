@@ -130,6 +130,33 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
   const uint32_t odd_base = frames + 4U * (vword(yc, cfg::kOddFrameDatum) +
                                            cfg::kStrip * (vword(yc, cfg::kOddOffset) -
                                                           vword(yc, cfg::kOddBegin)));
+  const uint32_t cbw = geom(cfg::kImColBlock);
+  const uint32_t rb = geom(cfg::kImRowBlock);
+  if (rb > 1U) {
+    // Column-blocked pages (see the host): rows of this strip are row_bytes apart in a page.
+    const uint32_t row_bytes = cbw * cfg::kStripBytes;
+    const uint32_t cb = s / cbw;
+    const uint32_t col = (s - cb * cbw) * cfg::kStripBytes;
+    const uint32_t page0 = (p * ((S + cbw - 1U) / cbw) + cb) * ((H + rb - 1U) / rb);
+    uint32_t n = out_begin;
+#pragma GCC unroll 1
+    while (n < out_end) {
+      const uint32_t r0 = n % rb;
+      const uint32_t last = min_u32(out_end, n - r0 + rb);
+      const uint64_t first = im.get_noc_addr(page0 + n / rb, r0 * row_bytes + col);
+      noc_async_write_one_packet_set_state(first, cfg::kStripBytes);
+      uint32_t dst = static_cast<uint32_t>(first);
+#pragma GCC unroll 1
+      for (; n < last; ++n) {
+        const uint32_t padded = lpy + n;
+        const uint32_t src =
+            ((padded & 1U) != 0 ? odd_base : even_base) + (padded >> 1) * cfg::kStripBytes;
+        noc_async_write_one_packet_with_state(src, dst);
+        dst += row_bytes;
+      }
+    }
+    return;
+  }
   const uint32_t column = s * cfg::kStripBytes;
   const uint32_t stride = im.get_aligned_page_size();  // page + B = next page in the bank
   const uint32_t groups = min_u32(NUM_DRAM_BANKS, out_end - out_begin);

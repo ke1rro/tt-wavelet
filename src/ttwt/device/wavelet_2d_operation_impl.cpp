@@ -1379,8 +1379,19 @@ template <typename Scheme>
   io.inputs = {tensor_args.ll.buffer(), tensor_args.lh.buffer(), tensor_args.hl.buffer(),
                tensor_args.hh.buffer()};
   io.outputs = {output.buffer(), output.buffer(), output.buffer(), output.buffer()};
-  io.im_pages = 2U * H;
-  io.im_page_bytes = strips * flat2d_config::kStripBytes;
+  // Column-blocked intermediate: plane p, column block cb (im_col_block strips) and row block
+  // (im_row_block rows) form one page of rows of cb's strips. Pass 0 writes one 64 B strip row
+  // per output row; in a narrow block consecutive rows sit cbw * 64 B apart instead of a whole
+  // image row, so their writes share DRAM rows. Pass 1 still reads every row run straight into
+  // its frame. cbw = strips with one row per page is the plain row-major layout.
+  const uint32_t im_row_block = std::max<uint32_t>(1U, flat2d_env("TTWT_FLAT2D_IM_RB", 32));
+  const uint32_t im_col_block =  // one row per page: the writer's bank-grouped row-major path
+      im_row_block == 1U ? strips
+                         : std::clamp<uint32_t>(flat2d_env("TTWT_FLAT2D_IM_CBW", 16), 1U, strips);
+  io.geometry[flat2d_config::kImColBlock] = im_col_block;
+  io.geometry[flat2d_config::kImRowBlock] = im_row_block;
+  io.im_pages = 2U * tt::div_up(strips, im_col_block) * tt::div_up(H, im_row_block);
+  io.im_page_bytes = im_row_block * im_col_block * flat2d_config::kStripBytes;
   return build_flat2d_workload(mesh_device, io, tensor_coords);
 }
 

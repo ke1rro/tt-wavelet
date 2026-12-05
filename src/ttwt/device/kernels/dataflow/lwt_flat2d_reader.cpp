@@ -247,7 +247,7 @@ ALWI void read_band_strip(const BandAccessor &band, const uint32_t dst0, const u
   }
 }
 
-// Inverse pass 1: rows of the approximation/detail x planes (intermediate pages p * H + y).
+// Inverse pass 1: rows of the approximation/detail x planes from the column-blocked intermediate.
 template <typename ImAccessor>
 ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk) {
   const uint32_t H = geom(cfg::kHeight);
@@ -255,6 +255,10 @@ ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32
   const uint32_t pitch = geom(cfg::kRowPitch);
   const uint32_t y0 = chunk * R;
   const uint32_t nr = min_u32(R, H - y0);
+  const uint32_t cbw = geom(cfg::kImColBlock);
+  const uint32_t rb = geom(cfg::kImRowBlock);
+  const uint32_t ncb = (geom(cfg::kStrips) + cbw - 1U) / cbw;
+  const uint32_t nrb = (H + rb - 1U) / rb;
 #pragma GCC unroll 1
   for (uint32_t plane = 0; plane < 2U; ++plane) {
     const uint32_t begin = hword(plane == 0 ? cfg::kInitBegin0 : cfg::kInitBegin1);
@@ -263,11 +267,24 @@ ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32
     // Whole 64 B runs: the planner keeps datum and begin congruent mod 16, and the few extra
     // leading/trailing coefficients land in guard or stale positions outside every cone.
     const uint32_t begin16 = begin & ~15U;
-    const uint32_t bytes = (((begin + length + 15U) & ~15U) - begin16) * 4U;
     const uint32_t dst0 = frames + 4U * (datum - (begin - begin16));
-    for (uint32_t r = 0; r < nr; ++r) {
-      noc_async_read(im.get_noc_addr(plane * H + y0 + r, begin16 * 4U), dst0 + 4U * r * pitch,
-                     bytes);
+    // Column-blocked pages (see the host): one run per column block and row.
+    const uint32_t s0 = begin16 / cfg::kStrip;
+    const uint32_t s1 = (begin + length + 15U) / cfg::kStrip;
+    const uint32_t row_bytes = cbw * cfg::kStripBytes;
+#pragma GCC unroll 1
+    for (uint32_t cb = s0 / cbw; cb * cbw < s1; ++cb) {
+      const uint32_t sa = max_u32(s0, cb * cbw);
+      const uint32_t bytes = (min_u32(s1, (cb + 1U) * cbw) - sa) * cfg::kStripBytes;
+      const uint32_t col = (sa - cb * cbw) * cfg::kStripBytes;
+      const uint32_t dst = dst0 + (sa - s0) * cfg::kStripBytes;
+      const uint32_t page0 = (plane * ncb + cb) * nrb;
+#pragma GCC unroll 1
+      for (uint32_t r = 0; r < nr; ++r) {
+        const uint32_t y = y0 + r;
+        noc_async_read(im.get_noc_addr(page0 + y / rb, (y % rb) * row_bytes + col),
+                       dst + 4U * r * pitch, bytes);
+      }
     }
   }
   noc_async_read_barrier();
