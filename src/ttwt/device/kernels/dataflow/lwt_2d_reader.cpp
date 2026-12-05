@@ -355,6 +355,72 @@ write_polyphase_tile(const uint32_t input_height, const uint32_t input_width, co
   const uint32_t y_end = std::min(rectangle.y_begin + rectangle.y_length, tile_y + kTileSide);
   const uint32_t x_begin = std::max(rectangle.x_begin, tile_x);
   const uint32_t x_end = std::min(rectangle.x_begin + rectangle.x_length, tile_x + kTileSide);
+  if constexpr (Interior) {
+    // Hoisted addressing: per-column source/destination offsets computed once per tile; the
+    // staged source tiles of an interior macro tile are consecutive, so no per-element search.
+    uint32_t source_column_bytes[kTileSide];
+    uint32_t destination_column[kTileSide];
+    const uint32_t first_column = source_tiles.columns[0];
+    const uint32_t width = x_end - x_begin;
+    for (uint32_t i = 0; i < width; ++i) {
+      const uint32_t polyphase_x = x_begin + i;
+      const uint32_t source_x = 2 * polyphase_x + parity_x - pad_x;
+      source_column_bytes[i] = (source_x / kTileSide - first_column) * kTileBytes +
+                               tile_face_column_offset(source_x % kTileSide) * sizeof(float);
+      destination_column[i] = tile_face_column_offset(polyphase_x - tile_x);
+    }
+    const uint32_t first_row = source_tiles.rows[0];
+    const uint32_t row_stride = source_tiles.column_count * kTileBytes;
+    float *out = const_cast<float *>(reinterpret_cast<volatile float *>(destination));
+    for (uint32_t polyphase_y = y_begin; polyphase_y < y_end; ++polyphase_y) {
+      const uint32_t source_y = 2 * polyphase_y + parity_y - pad_y;
+      const uint32_t row_base = scratch_addr + (source_y / kTileSide - first_row) * row_stride +
+                                tile_face_row_offset(source_y % kTileSide) * sizeof(float);
+      float *row_out = out + tile_face_row_offset(polyphase_y - tile_y);
+#pragma GCC unroll 4
+      for (uint32_t i = 0; i < width; ++i) {
+        row_out[destination_column[i]] =
+            *reinterpret_cast<const float *>(row_base + source_column_bytes[i]);
+      }
+    }
+    return;
+  }
+  if constexpr (Mode == ttwt::operations::wavelet::BoundaryMode::kSymmetric) {
+    // Boundary macro tile, symmetric extension: map columns and rows through the extension once
+    // (per column / per row, including the staged-tile lookup) instead of once per element.
+    uint32_t source_column_bytes[kTileSide];
+    uint32_t destination_column[kTileSide];
+    const uint32_t width = x_end - x_begin;
+    for (uint32_t i = 0; i < width; ++i) {
+      const uint32_t polyphase_x = x_begin + i;
+      const int32_t raw_x = 2 * static_cast<int32_t>(polyphase_x) + static_cast<int32_t>(parity_x) -
+                            static_cast<int32_t>(pad_x);
+      const uint32_t source_x = ttwt::operations::wavelet::make_symmetric_index_i32(raw_x, input_width);
+      const uint32_t tile_column =
+          find_index(source_tiles.columns, source_tiles.column_count, source_x / kTileSide);
+      source_column_bytes[i] =
+          tile_column * kTileBytes + tile_face_column_offset(source_x % kTileSide) * sizeof(float);
+      destination_column[i] = tile_face_column_offset(polyphase_x - tile_x);
+    }
+    const uint32_t row_stride = source_tiles.column_count * kTileBytes;
+    float *out = const_cast<float *>(reinterpret_cast<volatile float *>(destination));
+    for (uint32_t polyphase_y = y_begin; polyphase_y < y_end; ++polyphase_y) {
+      const int32_t raw_y = 2 * static_cast<int32_t>(polyphase_y) + static_cast<int32_t>(parity_y) -
+                            static_cast<int32_t>(pad_y);
+      const uint32_t source_y = ttwt::operations::wavelet::make_symmetric_index_i32(raw_y, input_height);
+      const uint32_t tile_row =
+          find_index(source_tiles.rows, source_tiles.row_count, source_y / kTileSide);
+      const uint32_t row_base = scratch_addr + tile_row * row_stride +
+                                tile_face_row_offset(source_y % kTileSide) * sizeof(float);
+      float *row_out = out + tile_face_row_offset(polyphase_y - tile_y);
+#pragma GCC unroll 4
+      for (uint32_t i = 0; i < width; ++i) {
+        row_out[destination_column[i]] =
+            *reinterpret_cast<const float *>(row_base + source_column_bytes[i]);
+      }
+    }
+    return;
+  }
   for (uint32_t polyphase_y = y_begin; polyphase_y < y_end; ++polyphase_y) {
     const int32_t raw_y = 2 * static_cast<int32_t>(polyphase_y) + static_cast<int32_t>(parity_y) -
                           static_cast<int32_t>(pad_y);
