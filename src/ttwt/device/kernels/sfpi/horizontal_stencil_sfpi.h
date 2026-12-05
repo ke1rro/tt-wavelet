@@ -329,6 +329,133 @@ inline void _flat_aligned_taps(const uint32_t h_packed[K]) {
   TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
 }
 
+// SFPLOADMACRO form of the aligned taps: every tap load also schedules its SFPMAD (and the last
+// one the store), so a group of 32 lanes costs K + 1 issued instructions instead of 4 + 2K (K=3:
+// one extra NOP). The chain is base -> + h0*t0 -> + h1*t1 [-> + h2*t2], each MAD writing the tap
+// register it just loaded; the result is stored over the last tap, so DEST tile K holds the output.
+// A scheduled MAD's VA and VC come from its instruction template, so K <= 2 runs the pair's two
+// groups as two register sets (an odd load address selects LREG4..7) with four templates; K = 3
+// has three templates and runs one group at a time. Delays count cycles; the comments give the
+// issue slot each scheduled instruction executes in (MAD results need one cycle gap).
+template <uint32_t Macro, uint32_t MadBits, uint32_t StoreBits>
+inline void _flat_lm_sequence() {
+  constexpr uint32_t sequence = (MadBits << 8) | (StoreBits << 24);
+  if constexpr (StoreBits == 0) {
+    TTI_SFPCONFIG(sequence & 0xFFFF, 4 + Macro, 1);
+  } else {
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, sequence & 0xFFFF);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, sequence >> 16);
+    TTI_SFPCONFIG(0, 4 + Macro, 0);
+  }
+}
+
+constexpr uint32_t flat_lm_mad(const uint32_t delay, const uint32_t templ) {
+  return 0x80U | (delay << 3) | (4U + templ);  // VB := loaded LREG, VD := loaded LREG
+}
+constexpr uint32_t flat_lm_store(const uint32_t delay) { return (delay << 3) | 3U; }
+
+template <uint8_t K>
+inline void _flat_lm_taps_init() {
+  _flat_aligned_taps_init();
+  // Instruction templates: VD = 12 + i captures the instruction into template i.
+  if constexpr (K <= 2) {
+    // Group a: t0 -> L0, t1 -> L1, base L2. Group b: t0 -> L4, t1 -> L5, base L6. h0 L3, h1 L7.
+    TTI_SFPMAD(p_sfpu::LREG3, 0, p_sfpu::LREG2, 12, 0);  // L0 = h0 * L0 + L2
+    TTI_SFPMAD(p_sfpu::LREG3, 0, p_sfpu::LREG6, 13, 0);  // L4 = h0 * L4 + L6
+    TTI_SFPMAD(p_sfpu::LREG7, 0, p_sfpu::LREG0, 14, 0);  // L1 = h1 * L1 + L0
+    TTI_SFPMAD(p_sfpu::LREG7, 0, p_sfpu::LREG4, 15, 0);  // L5 = h1 * L5 + L4
+    TTI_SFPNOP;
+    if constexpr (K == 1) {
+      _flat_lm_sequence<0, flat_lm_mad(0, 0), flat_lm_store(2)>();
+      _flat_lm_sequence<1, flat_lm_mad(0, 1), flat_lm_store(2)>();
+    } else {
+      _flat_lm_sequence<0, flat_lm_mad(0, 0), 0>();
+      _flat_lm_sequence<1, flat_lm_mad(0, 1), 0>();
+      _flat_lm_sequence<2, flat_lm_mad(0, 2), flat_lm_store(2)>();
+      _flat_lm_sequence<3, flat_lm_mad(0, 3), flat_lm_store(2)>();
+    }
+  } else {
+    // t0 -> L0, t1 -> L1, t2 -> L2, base L3, h0..h2 in L4..L6.
+    TTI_SFPMAD(p_sfpu::LREG4, 0, p_sfpu::LREG3, 12, 0);  // L0 = h0 * L0 + L3
+    TTI_SFPMAD(p_sfpu::LREG5, 0, p_sfpu::LREG0, 13, 0);  // L1 = h1 * L1 + L0
+    TTI_SFPMAD(p_sfpu::LREG6, 0, p_sfpu::LREG1, 14, 0);  // L2 = h2 * L2 + L1
+    TTI_SFPNOP;
+    _flat_lm_sequence<0, flat_lm_mad(0, 0), 0>();
+    _flat_lm_sequence<1, flat_lm_mad(1, 1), 0>();
+    _flat_lm_sequence<2, flat_lm_mad(1, 2), flat_lm_store(3)>();
+  }
+  // Misc: StoreMod0 unused, every macro stores with its load's Mod0 (FP32), delays count cycles.
+  TTI_SFPCONFIG(0x0F0, 8, 1);
+  TTI_SFPNOP;
+}
+
+template <uint8_t K>
+inline void _flat_lm_taps_body() {
+  constexpr uint32_t fp32 = sfpi::SFPLOAD_MOD0_FMT_FP32;
+  if constexpr (K <= 2) {
+    // slot: 0 LD L2 | 1 LD L6 | 2 LM t0a (MAD 3) | 3 LM t0b (MAD 4)
+    // K=1: stores at 5 and 6. K=2: 4 LM t1a (MAD 5, store 7) | 5 LM t1b (MAD 6, store 8).
+    TTI_SFPLOAD(p_sfpu::LREG2, fp32, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG6, fp32, ADDR_MOD_7, 2);
+    if constexpr (K == 1) {
+      TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 64);
+      TTI_SFPLOADMACRO((1 << 2) | 0, fp32, ADDR_MOD_6, 66 | 1);
+    } else {
+      TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 64);
+      TTI_SFPLOADMACRO((1 << 2) | 0, fp32, ADDR_MOD_7, 66 | 1);
+      TTI_SFPLOADMACRO((2 << 2) | 1, fp32, ADDR_MOD_7, 128);
+      TTI_SFPLOADMACRO((3 << 2) | 1, fp32, ADDR_MOD_6, 130 | 1);
+    }
+  } else {
+    // Per group: 0 LD L3 | 1 LM t0 (MAD 2) | 2 LM t1 (MAD 4) | 3 NOP | 4 LM t2 (MAD 6, store 8).
+    TTI_SFPLOAD(p_sfpu::LREG3, fp32, ADDR_MOD_7, 0);
+    TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 64);
+    TTI_SFPLOADMACRO((1 << 2) | 1, fp32, ADDR_MOD_7, 128);
+    TTI_SFPNOP;
+    TTI_SFPLOADMACRO((2 << 2) | 2, fp32, ADDR_MOD_7, 192);
+    TTI_SFPLOAD(p_sfpu::LREG3, fp32, ADDR_MOD_7, 2);
+    TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 66);
+    TTI_SFPLOADMACRO((1 << 2) | 1, fp32, ADDR_MOD_7, 130);
+    TTI_SFPNOP;
+    TTI_SFPLOADMACRO((2 << 2) | 2, fp32, ADDR_MOD_6, 194);
+  }
+}
+
+template <uint8_t K>
+inline void _flat_lm_taps(const uint32_t h_packed[K]) {
+  static_assert(K >= 1 && K <= 3, "aligned-tap flat stencil supports 1..3 taps");
+  constexpr uint32_t kBodyLength = K == 1 ? 4 : (K == 2 ? 6 : 10);
+  math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+  TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+  if constexpr (K <= 2) {
+    TT_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_UPPER, h_packed[0] >> 16);
+    TT_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_LOWER, h_packed[0] & 0xFFFF);
+    if constexpr (K == 2) {
+      TT_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, h_packed[1] >> 16);
+      TT_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, h_packed[1] & 0xFFFF);
+    }
+  } else {
+#pragma GCC unroll 3
+    for (uint32_t j = 0; j < 3; ++j) {
+      TT_SFPLOADI(p_sfpu::LREG4 + j, sfpi::SFPLOADI_MOD0_UPPER, h_packed[j] >> 16);
+      TT_SFPLOADI(p_sfpu::LREG4 + j, sfpi::SFPLOADI_MOD0_LOWER, h_packed[j] & 0xFFFF);
+    }
+  }
+  TTI_REPLAY(0, kBodyLength, 1, 1);
+  _flat_lm_taps_body<K>();
+#pragma GCC unroll 1
+  for (uint32_t pair = 1; pair < 16; ++pair) {
+    TTI_REPLAY(0, kBodyLength, 0, 0);
+  }
+  // Let the last scheduled MADs / stores drain before anything else issues to the SFPU.
+  TTI_SFPNOP;
+  TTI_SFPNOP;
+  TTI_SFPNOP;
+  TTI_SFPNOP;
+  math::clear_dst_reg_addr();
+  TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+}
+
 } // namespace sfpu
 } // namespace ckernel
 
@@ -376,4 +503,13 @@ inline void flat_taps_init() { MATH((ckernel::sfpu::_flat_aligned_taps_init()));
 template <uint8_t K>
 inline void flat_taps_tile(std::array<uint32_t, K> h_packed) {
   MATH((ckernel::sfpu::_flat_aligned_taps<K>(h_packed.data())));
+}
+
+// SFPLOADMACRO taps: the result lands in DEST tile K (over the last tap), not in the base tile.
+template <uint8_t K>
+inline void flat_lm_taps_init() { MATH((ckernel::sfpu::_flat_lm_taps_init<K>())); }
+
+template <uint8_t K>
+inline void flat_lm_taps_tile(std::array<uint32_t, K> h_packed) {
+  MATH((ckernel::sfpu::_flat_lm_taps<K>(h_packed.data())));
 }

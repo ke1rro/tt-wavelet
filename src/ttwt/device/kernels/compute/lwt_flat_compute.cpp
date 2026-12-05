@@ -205,6 +205,10 @@ __attribute__((noinline)) void flat_route_end(const FlatTokens &tokens, const bo
 #ifndef FLAT_PIPELINED_UNPACK
 #define FLAT_PIPELINED_UNPACK 1
 #endif
+// SFPLOADMACRO aligned taps (result in DEST tile K).
+#ifndef FLAT_LM_TAPS
+#define FLAT_LM_TAPS 1
+#endif
 
 // Pipelined unpack-to-DEST for the aligned-tap blocks. The LLK unpack-to-DEST hands every tile
 // through MATH (MATH drains its pipe, SFPU included, mails the DEST index, then waits for the
@@ -281,7 +285,13 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
                               uint32_t (&tap_page)[3], const uint32_t (&tap_x)[3],
                               const uint32_t base_page0, const uint32_t block_count) {
   copy_init(cb_frames);
+#if FLAT_LM_TAPS
+  flat_lm_taps_init<K>();
+  constexpr uint32_t kOut = K;  // the macro taps store the result over the last tap
+#else
   flat_taps_init();
+  constexpr uint32_t kOut = kDstBase;
+#endif
 #if FLAT_PIPELINED_UNPACK
 #if defined(TRISC_UNPACK)
   const uint32_t operand_id = get_operand_id(cb_frames);
@@ -328,10 +338,14 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
       }
     }
 #if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 8))
+#if FLAT_LM_TAPS
+    flat_lm_taps_tile<K>(h_coeffs);
+#else
     flat_taps_tile<K>(h_coeffs);
 #endif
+#endif
     if constexpr (PostScalePacked != 0) {
-      scale_tile(kDstBase, PostScalePacked);
+      scale_tile(kOut, PostScalePacked);
     }
     tile_regs_commit();
   }
@@ -340,7 +354,7 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
   for (uint32_t block = 0; block < block_count; ++block) {
     tile_regs_wait();
 #if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 131072))
-    pack_tile<true>(kDstBase, cb_frames, base_page);
+    pack_tile<true>(kOut, cb_frames, base_page);
 #endif
     // tile_regs_release() without its ZEROACC: every block rewrites all of its DEST tiles, and
     // with no ZEROACC in flight no unpack write can lose its DstRowValid update.
@@ -364,13 +378,17 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
     }
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, 255, 0));
     copy_tile(cb_frames, base_page, kDstBase);
+#if FLAT_LM_TAPS
+    flat_lm_taps_tile<K>(h_coeffs);
+#else
     flat_taps_tile<K>(h_coeffs);
+#endif
     if constexpr (PostScalePacked != 0) {
-      scale_tile(kDstBase, PostScalePacked);
+      scale_tile(kOut, PostScalePacked);
     }
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile<true>(kDstBase, cb_frames, base_page);
+    pack_tile<true>(kOut, cb_frames, base_page);
     tile_regs_release();
     base_page += kBlockPages;
   }
