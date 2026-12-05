@@ -191,7 +191,7 @@ struct Logical1DShape {
 }
 
 [[nodiscard]] uint32_t ilwt_interleave_batch_sticks(const tt::ARCH architecture) {
-  return architecture == tt::ARCH::WORMHOLE_B0 ? kIlwtInterleaveBatchSticks : 1U;
+  return kIlwtInterleaveBatchSticks;  // Blackhole: batch 96 sticks per write barrier (was 1)
 }
 
 [[nodiscard]] bool supports_hybrid_tile_mirror(const tt::ARCH architecture,
