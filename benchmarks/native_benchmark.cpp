@@ -268,8 +268,8 @@ int main(int argc, char **argv) {
         if (!forward) {
           elements = band_elements * (one_d ? 2 : 4);
         }
-        if (bytes != elements * sizeof(float) || bytes > 512ULL * 1024 * 1024) {
-          throw std::invalid_argument("Wrong/oversized input payload");
+        if (bytes != elements * sizeof(float)) {
+          throw std::invalid_argument("Wrong input payload size");
         }
         std::vector<float> payload(elements);
         std::cin.read(reinterpret_cast<char *>(payload.data()),
