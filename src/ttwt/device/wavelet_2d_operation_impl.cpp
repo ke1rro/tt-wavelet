@@ -1231,13 +1231,14 @@ template <typename Scheme>
   io.outputs = {std::get<0>(outputs).buffer(), std::get<1>(outputs).buffer(),
                 std::get<2>(outputs).buffer(), std::get<3>(outputs).buffer()};
   io.im_pages = 2U * strips * 2U;
-  // Column pages hold ceil(H / 2) strip rows. Their pitch is padded to an odd multiple of 1 KiB:
-  // at H = 4096 / 8192 the natural 128 / 256 KiB pitch puts the same rows of neighbouring pages in
-  // one DRAM bank row set, and concurrent strips then conflict (measured ~25% slower than 8224).
-  constexpr uint32_t kColumnPageGranule = 1024;
-  const uint32_t column_page_kib = tt::div_up(tt::div_up(H, 2U) * flat2d_config::kStripBytes,
-                                              kColumnPageGranule);
-  io.im_page_bytes = (column_page_kib | 1U) * kColumnPageGranule;
+  // Column pages hold ceil(H / 2) strip rows. Their pitch is padded to an odd multiple of 8 KiB:
+  // at H = 4096 / 8192 / 10240 the natural 128 / 256 / 320 KiB pitch keeps neighbouring pages of a
+  // bank on the same DRAM bank bits, and concurrent strips conflict. Measured granules: 1 KiB
+  // removes most of the conflict, 8-16 KiB is best, 32 KiB is slower again.
+  constexpr uint32_t kColumnPageGranule = 8192;
+  const uint32_t column_page_granules = tt::div_up(tt::div_up(H, 2U) * flat2d_config::kStripBytes,
+                                                   kColumnPageGranule);
+  io.im_page_bytes = (column_page_granules | 1U) * kColumnPageGranule;
   return build_flat2d_workload(mesh_device, io, tensor_coords);
 }
 
