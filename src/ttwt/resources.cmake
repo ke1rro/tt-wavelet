@@ -4,31 +4,15 @@ set(TT_WAVELET_RUNTIME_FILES
     common/boundary.hpp
     common/signal_extension.hpp
     common/storage_contract.hpp
-    device/kernels/compute/lwt_2d_compute.cpp
     device/kernels/compute/lwt_compute.cpp
-    device/kernels/compute/lwt_flat_compute.cpp
     device/kernels/dataflow/lwt_2d_reader.cpp
     device/kernels/dataflow/lwt_2d_writer.cpp
-    device/kernels/dataflow/lwt_flat2d_reader.cpp
-    device/kernels/dataflow/lwt_flat2d_writer.cpp
-    device/kernels/dataflow/lwt_flat_reader.cpp
-    device/kernels/dataflow/lwt_flat_writer.cpp
     device/kernels/dataflow/lwt_reader.cpp
     device/kernels/dataflow/lwt_writer.cpp
-    device/kernels/primitives/blackhole/llk_math_unary_datacopy_32x16_api.h
-    device/kernels/primitives/wormhole/llk_math_unary_datacopy_32x16_api.h
-    device/kernels/primitives/config_page.hpp
-    device/kernels/primitives/interleave.hpp
-    device/kernels/primitives/noc_local.hpp
     device/kernels/primitives/stick_cache.hpp
-    device/kernels/primitives/tile_2d_layout.hpp
-    device/kernels/primitives/tile_move_copy_32x16.h
-    device/kernels/primitives/workspace_layout.hpp
     device/kernels/sfpi/horizontal_stencil_sfpi.h
     device/kernels/sfpi/lwt_sfpi_common.h
     device/kernels/sfpi/scale_sfpi.h
-    device/kernels/sfpi/vertical_stencil_sfpi.h
-    device/protocol/flat2d_config.hpp
     device/protocol/lwt_2d_config.hpp
     device/protocol/lwt_config.hpp
     planner/static_scheme.hpp

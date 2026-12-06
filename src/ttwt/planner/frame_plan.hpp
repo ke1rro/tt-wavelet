@@ -31,7 +31,7 @@
 
 namespace ttwt::operations::wavelet {
 
-namespace flat_protocol {
+namespace frame_protocol {
 constexpr uint32_t kBlockElements = 1024;  // one 32x32 FP32 tile
 constexpr uint32_t kPageElements = 4;      // 16 B raw CB pages
 constexpr uint32_t kChunkWordCount = device_protocol::kLwtChunkConfigWordCount;
@@ -55,20 +55,20 @@ constexpr uint32_t kEvenBegin = 12;
 constexpr uint32_t kOddFrameDatum = 13;
 constexpr uint32_t kOddOffset = 14;
 constexpr uint32_t kOddBegin = 15;
-} // namespace flat_protocol
+} // namespace frame_protocol
 
-struct FlatRouteArgs {
+struct RouteArgs {
   uint32_t base_page0{0};
   uint32_t source_datum0{0};
 };
 
-struct FlatPlan {
+struct FramePlan {
   uint32_t lo_datums{0};
   uint32_t frame_elements{0};
   uint32_t block_count{0};
   uint32_t total_datums{0};
   uint32_t chunk_count{0};
-  std::vector<FlatRouteArgs> routes;
+  std::vector<RouteArgs> routes;
   std::vector<uint32_t> chunk_words;
 
   [[nodiscard]] uint64_t frames_bytes() const noexcept {
@@ -76,7 +76,7 @@ struct FlatPlan {
   }
 };
 
-namespace flat_detail {
+namespace frame_detail {
 
 struct ReplayRoute {
   StepType type{StepType::kPredict};
@@ -105,7 +105,7 @@ struct Replay {
       const uint32_t base = route.type == StepType::kPredict ? 1U : 0U;
       const uint32_t source = 1U - base;
       const uint32_t k = execution_detail::coefficient_count(route);
-      TT_FATAL(route.source_length >= k, "Flat 1D plan requires streams at least K long");
+      TT_FATAL(route.source_length >= k, "1D plan requires streams at least K long");
       const int64_t out_shift = shift[base] + static_cast<int64_t>(route.base_offset);
       entry.base_phys = phys[base];
       entry.source_phys = phys[source];
@@ -128,7 +128,7 @@ struct Replay {
   result.final_odd_shift = shift[1];
   TT_FATAL(result.final_even_shift == plan.final_even_shift &&
                result.final_odd_shift == plan.final_odd_shift,
-           "Flat replay disagrees with the forward plan's final stream shifts");
+           "Frame replay disagrees with the forward plan's final stream shifts");
   return result;
 }
 
@@ -155,13 +155,13 @@ struct FrameLayout {
 [[nodiscard]] inline FrameLayout finish_layout(const int64_t c0, const int64_t c1,
                                                const int64_t frame_extent,
                                                const std::vector<ReplayRoute> &executed,
-                                               std::vector<FlatRouteArgs> &args) {
+                                               std::vector<RouteArgs> &args) {
   FrameLayout layout;
   layout.c[0] = c0;
   layout.c[1] = c1;
-  TT_FATAL(frame_extent > 0, "Flat 1D frame is empty");
+  TT_FATAL(frame_extent > 0, "1D frame is empty");
   const int64_t frame =
-      tt::round_up(frame_extent, static_cast<int64_t>(flat_protocol::kBlockElements));
+      tt::round_up(frame_extent, static_cast<int64_t>(frame_protocol::kBlockElements));
   int64_t min_off = 0;
   int64_t max_end = 0;
   for (const auto &route : executed) {
@@ -176,7 +176,7 @@ struct FrameLayout {
   const int64_t hi = tt::round_up(max_end, int64_t{32});
   const int64_t total = lo + 2 * frame + hi;
   TT_FATAL(total <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max() / sizeof(float)),
-           "Flat 1D frame layout is too large");
+           "1D frame layout is too large");
   layout.lo = static_cast<uint32_t>(lo);
   layout.frame = static_cast<uint32_t>(frame);
   layout.total = static_cast<uint32_t>(total);
@@ -185,14 +185,14 @@ struct FrameLayout {
   args.reserve(executed.size());
   for (const auto &route : executed) {
     const int64_t base_datum = lo + static_cast<int64_t>(route.base_phys) * frame;
-    FlatRouteArgs entry{.base_page0 = static_cast<uint32_t>(base_datum / 4)};
-    TT_FATAL(base_datum % 4 == 0, "Flat 1D base frame is not 16 B aligned");
+    RouteArgs entry{.base_page0 = static_cast<uint32_t>(base_datum / 4)};
+    TT_FATAL(base_datum % 4 == 0, "1D base frame is not 16 B aligned");
     if (route.type == StepType::kPredict || route.type == StepType::kUpdate) {
       const int64_t source_datum = lo + static_cast<int64_t>(route.source_phys) * frame +
                                    layout.c[route.base_phys] - layout.c[route.source_phys] +
                                    route.window;
       TT_FATAL(source_datum >= 0 && source_datum + frame + 16 <= total,
-               "Flat 1D source window leaves the frame buffer");
+               "1D source window leaves the frame buffer");
       entry.source_datum0 = static_cast<uint32_t>(source_datum);
     }
     args.push_back(entry);
@@ -202,15 +202,15 @@ struct FrameLayout {
 
 [[nodiscard]] inline uint32_t u32(const int64_t value, const char *label) {
   TT_FATAL(value >= 0 && value <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
-           "Flat 1D {} {} is out of range", label, value);
+           "1D {} {} is out of range", label, value);
   return static_cast<uint32_t>(value);
 }
 
-} // namespace flat_detail
+} // namespace frame_detail
 
 // The flat path needs every predict/update source stream to be at least K long (the planner's
 // short-stream convolution clamp is not modelled) and both split streams to be non-trivial.
-[[nodiscard]] inline bool flat_plan_supported(const LiftingForwardPlan &plan) {
+[[nodiscard]] inline bool frame_plan_supported(const LiftingForwardPlan &plan) {
   for (const auto &route : plan.routes) {
     if (is_predict_update_step(route.type) &&
         route.source_length < execution_detail::coefficient_count(route)) {
@@ -222,12 +222,12 @@ struct FrameLayout {
 
 // Forward (LWT) flat plan. chunk_count is the requested number of chunks per sample; it grows in
 // multiples of the request (keeping cores evenly loaded) until the frames fit in l1_budget_bytes.
-[[nodiscard]] inline FlatPlan make_flat_forward_plan(const LiftingForwardPlan &plan,
+[[nodiscard]] inline FramePlan make_forward_frame_plan(const LiftingForwardPlan &plan,
                                                      const int delay_even, const int delay_odd,
                                                      uint32_t chunk_count,
                                                      const uint32_t chunk_step_request,
                                                      const uint64_t l1_budget_bytes) {
-  using namespace flat_detail;
+  using namespace frame_detail;
   const Replay rep = replay(plan, delay_even, delay_odd);
   const StepType inline_scale = execution_detail::terminal_scale_inline(plan).scale_type;
   std::vector<ReplayRoute> executed;
@@ -286,7 +286,7 @@ struct FrameLayout {
       const int64_t out_extent = canonical_start + static_cast<int64_t>(init.end - init.begin);
       extent = std::max(extent, out_extent - std::min(c0, c1));
     }
-    FlatPlan result;
+    FramePlan result;
     const FrameLayout layout = finish_layout(c0, c1, extent, executed, result.routes);
     const bool fits = uint64_t{layout.total} * sizeof(float) <= l1_budget_bytes;
     if (!fits && chunk_count < max_chunks) {
@@ -294,36 +294,36 @@ struct FrameLayout {
           std::min<size_t>(max_chunks, size_t{chunk_count} + chunk_step));
       continue;
     }
-    TT_FATAL(fits, "Flat LWT frames need {} bytes/core, exceeding the {}-byte L1 budget",
+    TT_FATAL(fits, "LWT frames need {} bytes/core, exceeding the {}-byte L1 budget",
              uint64_t{layout.total} * sizeof(float), l1_budget_bytes);
 
     result.lo_datums = layout.lo;
     result.frame_elements = layout.frame;
-    result.block_count = layout.frame / flat_protocol::kBlockElements;
+    result.block_count = layout.frame / frame_protocol::kBlockElements;
     result.total_datums = layout.total;
     result.chunk_count = static_cast<uint32_t>(chunks);
-    result.chunk_words.assign(chunks * flat_protocol::kChunkWordCount, 0);
+    result.chunk_words.assign(chunks * frame_protocol::kChunkWordCount, 0);
     const int64_t frame_base[2] = {layout.lo, static_cast<int64_t>(layout.lo) + layout.frame};
     const uint32_t even_phys = rep.final_even_phys;
     const uint32_t odd_phys = rep.final_odd_phys;
     for (size_t index = 0; index < chunks; ++index) {
       const auto &init = inits[index];
       const int64_t b = static_cast<int64_t>(init.begin);
-      uint32_t *words = result.chunk_words.data() + index * flat_protocol::kChunkWordCount;
+      uint32_t *words = result.chunk_words.data() + index * frame_protocol::kChunkWordCount;
       const int64_t even_pos = static_cast<int64_t>(init.even.begin) + delay_even - (b + c0);
       const int64_t odd_pos = static_cast<int64_t>(init.odd.begin) + delay_odd - (b + c1);
       TT_FATAL(even_pos >= 0 && odd_pos >= 0 &&
                    even_pos + static_cast<int64_t>(init.even.length()) <= layout.frame &&
                    odd_pos + static_cast<int64_t>(init.odd.length()) <= layout.frame,
-               "Flat LWT initial streams fall outside their frames");
-      words[flat_protocol::kInitBegin0] = u32(static_cast<int64_t>(init.even.begin), "even begin");
-      words[flat_protocol::kInitLength0] = u32(static_cast<int64_t>(init.even.length()), "even len");
-      words[flat_protocol::kInitDatum0] = u32(frame_base[0] + even_pos, "even datum");
-      words[flat_protocol::kInitBegin1] = u32(static_cast<int64_t>(init.odd.begin), "odd begin");
-      words[flat_protocol::kInitLength1] = u32(static_cast<int64_t>(init.odd.length()), "odd len");
-      words[flat_protocol::kInitDatum1] = u32(frame_base[1] + odd_pos, "odd datum");
-      words[flat_protocol::kOutBegin] = u32(b, "output begin");
-      words[flat_protocol::kOutLength] = u32(static_cast<int64_t>(init.end - init.begin), "out len");
+               "LWT initial streams fall outside their frames");
+      words[frame_protocol::kInitBegin0] = u32(static_cast<int64_t>(init.even.begin), "even begin");
+      words[frame_protocol::kInitLength0] = u32(static_cast<int64_t>(init.even.length()), "even len");
+      words[frame_protocol::kInitDatum0] = u32(frame_base[0] + even_pos, "even datum");
+      words[frame_protocol::kInitBegin1] = u32(static_cast<int64_t>(init.odd.begin), "odd begin");
+      words[frame_protocol::kInitLength1] = u32(static_cast<int64_t>(init.odd.length()), "odd len");
+      words[frame_protocol::kInitDatum1] = u32(frame_base[1] + odd_pos, "odd datum");
+      words[frame_protocol::kOutBegin] = u32(b, "output begin");
+      words[frame_protocol::kOutLength] = u32(static_cast<int64_t>(init.end - init.begin), "out len");
       const int64_t c_even = layout.c[even_phys];
       const int64_t c_odd = layout.c[odd_phys];
       TT_FATAL(canonical_start - c_even >= 0 &&
@@ -332,10 +332,10 @@ struct FrameLayout {
                    canonical_start - c_odd >= 0 &&
                    canonical_start - c_odd + static_cast<int64_t>(init.end - init.begin) <=
                        layout.frame,
-               "Flat LWT final streams fall outside their frames");
-      words[flat_protocol::kFinalEvenDatum] =
+               "LWT final streams fall outside their frames");
+      words[frame_protocol::kFinalEvenDatum] =
           u32(frame_base[even_phys] + canonical_start - c_even, "final even datum");
-      words[flat_protocol::kFinalOddDatum] =
+      words[frame_protocol::kFinalOddDatum] =
           u32(frame_base[odd_phys] + canonical_start - c_odd, "final odd datum");
     }
     return result;
@@ -343,12 +343,12 @@ struct FrameLayout {
 }
 
 // Inverse (ILWT) flat plan over the original-signal output intervals.
-[[nodiscard]] inline FlatPlan make_flat_inverse_plan(const LiftingInversePlan &inverse_plan,
+[[nodiscard]] inline FramePlan make_inverse_frame_plan(const LiftingInversePlan &inverse_plan,
                                                      const int delay_even, const int delay_odd,
                                                      uint32_t chunk_count,
                                                      const uint32_t chunk_step_request,
                                                      const uint64_t l1_budget_bytes) {
-  using namespace flat_detail;
+  using namespace frame_detail;
   const LiftingForwardPlan &plan = inverse_plan.forward_trace;
   const Replay rep = replay(plan, delay_even, delay_odd);
   std::vector<ReplayRoute> executed;
@@ -358,7 +358,7 @@ struct FrameLayout {
     if (route.type == StepType::kSwap || route_index + 2 >= plan.routes.size()) {
       continue;
     }
-    TT_FATAL(is_predict_update_step(route.type), "Flat ILWT supports only predict/update routes");
+    TT_FATAL(is_predict_update_step(route.type), "ILWT supports only predict/update routes");
     executed.push_back(route);
   }
 
@@ -409,7 +409,7 @@ struct FrameLayout {
       extent = std::max(extent, static_cast<int64_t>(chunk.reconstructed_odd.end) + delay_odd -
                                     (b + c1));
     }
-    FlatPlan result;
+    FramePlan result;
     const FrameLayout layout = finish_layout(c0, c1, extent, executed, result.routes);
     const bool fits = uint64_t{layout.total} * sizeof(float) <= l1_budget_bytes;
     if (!fits && chunk_count < max_chunks) {
@@ -417,47 +417,47 @@ struct FrameLayout {
           std::min<size_t>(max_chunks, size_t{chunk_count} + chunk_step));
       continue;
     }
-    TT_FATAL(fits, "Flat ILWT frames need {} bytes/core, exceeding the {}-byte L1 budget",
+    TT_FATAL(fits, "ILWT frames need {} bytes/core, exceeding the {}-byte L1 budget",
              uint64_t{layout.total} * sizeof(float), l1_budget_bytes);
 
     result.lo_datums = layout.lo;
     result.frame_elements = layout.frame;
-    result.block_count = layout.frame / flat_protocol::kBlockElements;
+    result.block_count = layout.frame / frame_protocol::kBlockElements;
     result.total_datums = layout.total;
     result.chunk_count = static_cast<uint32_t>(chunks);
-    result.chunk_words.assign(chunks * flat_protocol::kChunkWordCount, 0);
+    result.chunk_words.assign(chunks * frame_protocol::kChunkWordCount, 0);
     const int64_t frame_base[2] = {layout.lo, static_cast<int64_t>(layout.lo) + layout.frame};
     for (size_t index = 0; index < chunks; ++index) {
       const auto &chunk = chunk_plans[index];
       const int64_t b = static_cast<int64_t>(chunk.output_signal.begin / 2);
-      uint32_t *words = result.chunk_words.data() + index * flat_protocol::kChunkWordCount;
+      uint32_t *words = result.chunk_words.data() + index * frame_protocol::kChunkWordCount;
       const int64_t approx_pos = static_cast<int64_t>(chunk.canonical_approximation.begin) +
                                  canonical_start - (b + cs[approx_phys]);
       const int64_t detail_pos = static_cast<int64_t>(chunk.canonical_detail.begin) +
                                  canonical_start - (b + cs[detail_phys]);
-      words[flat_protocol::kInitBegin0] =
+      words[frame_protocol::kInitBegin0] =
           u32(static_cast<int64_t>(chunk.canonical_approximation.begin), "approx begin");
-      words[flat_protocol::kInitLength0] =
+      words[frame_protocol::kInitLength0] =
           u32(static_cast<int64_t>(chunk.canonical_approximation.length()), "approx len");
-      words[flat_protocol::kInitDatum0] = u32(frame_base[approx_phys] + approx_pos, "approx datum");
-      words[flat_protocol::kInitBegin1] =
+      words[frame_protocol::kInitDatum0] = u32(frame_base[approx_phys] + approx_pos, "approx datum");
+      words[frame_protocol::kInitBegin1] =
           u32(static_cast<int64_t>(chunk.canonical_detail.begin), "detail begin");
-      words[flat_protocol::kInitLength1] =
+      words[frame_protocol::kInitLength1] =
           u32(static_cast<int64_t>(chunk.canonical_detail.length()), "detail len");
-      words[flat_protocol::kInitDatum1] = u32(frame_base[detail_phys] + detail_pos, "detail datum");
-      words[flat_protocol::kOutBegin] =
+      words[frame_protocol::kInitDatum1] = u32(frame_base[detail_phys] + detail_pos, "detail datum");
+      words[frame_protocol::kOutBegin] =
           u32(static_cast<int64_t>(chunk.output_signal.begin), "output begin");
-      words[flat_protocol::kOutLength] =
+      words[frame_protocol::kOutLength] =
           u32(static_cast<int64_t>(chunk.output_signal.length()), "output length");
-      words[flat_protocol::kEvenFrameDatum] = u32(frame_base[0], "even frame datum");
-      words[flat_protocol::kEvenOffset] = u32(
+      words[frame_protocol::kEvenFrameDatum] = u32(frame_base[0], "even frame datum");
+      words[frame_protocol::kEvenOffset] = u32(
           static_cast<int64_t>(chunk.reconstructed_even.begin) + delay_even - (b + c0), "even off");
-      words[flat_protocol::kEvenBegin] =
+      words[frame_protocol::kEvenBegin] =
           u32(static_cast<int64_t>(chunk.reconstructed_even.begin), "even begin");
-      words[flat_protocol::kOddFrameDatum] = u32(frame_base[1], "odd frame datum");
-      words[flat_protocol::kOddOffset] = u32(
+      words[frame_protocol::kOddFrameDatum] = u32(frame_base[1], "odd frame datum");
+      words[frame_protocol::kOddOffset] = u32(
           static_cast<int64_t>(chunk.reconstructed_odd.begin) + delay_odd - (b + c1), "odd off");
-      words[flat_protocol::kOddBegin] =
+      words[frame_protocol::kOddBegin] =
           u32(static_cast<int64_t>(chunk.reconstructed_odd.begin), "odd begin");
     }
     return result;

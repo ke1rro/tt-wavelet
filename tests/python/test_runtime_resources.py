@@ -45,11 +45,11 @@ def test_package_initializes_root_and_canonical_reinitialization(tmp_path):
         list(pool.map(lambda _: native._set_resource_root(str(alias)), range(32)))
     assert Path(native._get_resource_root()) == root
     assert (
-        len(list(root.rglob("*.hpp"))) == 121
+        len(list(root.rglob("*.hpp"))) == 115
     )  # Generated and shared/primitives/protocol/planner headers
-    # Other resources are four SFPI .h files, the internal 32x16 .h facade and two LLK bodies,
-    # and six kernel .cpp files.
-    assert (root / "ttwt/device/kernels/primitives/tile_move_copy_32x16.h").is_file()
+    # Other resources are three SFPI .h files and five kernel .cpp files.
+    assert len(list(root.rglob("*.h"))) == 3
+    assert len(list(root.rglob("*.cpp"))) == 5
 
 
 @pytest.mark.parametrize(
@@ -57,9 +57,8 @@ def test_package_initializes_root_and_canonical_reinitialization(tmp_path):
     [
         "resources",
         "resources/ttwt/device/kernels/compute/lwt_compute.cpp",
-        "resources/ttwt/device/kernels/primitives/tile_move_copy_32x16.h",
-        "resources/ttwt/device/kernels/primitives/blackhole/llk_math_unary_datacopy_32x16_api.h",
-        "resources/ttwt/device/kernels/primitives/wormhole/llk_math_unary_datacopy_32x16_api.h",
+        "resources/ttwt/device/kernels/dataflow/lwt_2d_reader.cpp",
+        "resources/ttwt/device/kernels/sfpi/horizontal_stencil_sfpi.h",
         "resources/ttwt/generated/wavelet_schemes/db1.hpp",
     ],
 )
