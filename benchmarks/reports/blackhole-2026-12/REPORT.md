@@ -135,7 +135,10 @@ The excess and direct columns use the harness's rule: errors are normalised by m
 | 41c381d | Removed diagnostic hooks and superseded paths; flat paths always on for Blackhole | Cleanup; slice re-measured afterwards |
 | 2da501c, 183a9f2 | Intermediate DRAM pitches kept off bank-conflicting powers of two. Forward column pages are padded to an odd multiple of 8 KiB; the inverse row-block stride is odd | 10240: fwd 1.15–1.20×, inv bior3.9 / coif5 1.28× / 1.30×. 3200 inv 1.02–1.05×. 8192 coif17 fwd 1.60×. 5792 neutral |
 
-**Scope.** The flat paths cover Blackhole, symmetric boundary mode, DRAM-interleaved FP32 and single-image 2D (batch 1); every scheme passes `flat_plan_supported`. Everything else uses the original kernels with P1–P3: other boundary modes, batched 2D, other architectures (Wormhole), and plans the flat planner rejects. The unoptimised revision stays buildable as `/home/user/ttwt-base`.
+**Scope.** Each operation first tries to build the flat program (`try_build_*flat*_workload`). If a precondition fails, it builds the original program, i.e. the original kernels with P1–P3 (the fallback). Nothing is rejected; uncovered cases run at roughly the baseline speed.
+- **1D flat path:** Blackhole, every boundary mode and batch size. It falls back only on other architectures and for signals so short that a split stream is shorter than a lifting step's tap count (`flat_plan_supported`).
+- **2D flat path:** Blackhole, symmetric boundary mode and batch 1. All input and output tensors must be FP32 TILE DRAM-interleaved with 4 KiB pages, and one image row must fit a core's L1 frame budget. Every other 2D case falls back: other boundary modes, batched 2D, other layouts and other architectures (Wormhole).
+- The unoptimised revision stays buildable as `/home/user/ttwt-base`.
 
 **Diff.** The implementation diff is `implementation-d8a3d5b..183a9f2.diff`, 14 files, +4228/−10. The main new files are:
 - `planner/flat_plan.hpp` and `planner/flat_plan_2d.hpp`
@@ -151,13 +154,16 @@ The excess and direct columns use the harness's rule: errors are normalised by m
 | `--verify` on every timed case (NaN-poisoned outputs, PyWavelets reference) | 38/38 pass (table above) |
 | Symmetric 1D edge config (`configs/edge-sym.toml`; odd lengths, short signals, 5 schemes) | 40/40 pass |
 | Symmetric 2D edge config (`configs/edge2d-sym.toml`; sides 64, 97, 200, 333, 1000; 5 schemes), final layout | 50/50 pass |
-| Non-symmetric fallback, antireflect 1D + 2D (`configs/edge-antireflect2.toml` via `run_slice_anymode.sh`) | 70/70 pass |
+| Antireflect, 1D (flat path) + 2D (fallback) (`configs/edge-antireflect2.toml` via `run_slice_anymode.sh`) | 70/70 pass |
+| 1D in the other six boundary modes on the flat path: zero, constant, periodic, antisymmetric, smooth, reflect (`configs/edge-1d-<mode>.toml`; 5 schemes, lengths 1000 to 1,000,001, both directions), candidate and baseline | 237/240 pass on both sides. All 240 candidate outputs are byte-identical to the baseline's. The 3 failures are pre-existing (below) |
 | Stick-native 1D inverse input | 20/20 pass |
 | Odd and rectangular 2D on the flat path (97×333, 333×97, 1000×64, 64×1000, 1024×4096, 4096×96, 2049×777; bior3.9, coif5, coif17; forward and round-trip inverse; harness metric vs PyWavelets) | 42/42 pass, after both pitch commits (power-of-two shapes re-checked on 183a9f2) |
 | Batched 1D (db2, bior3.9, coif5, coif17; batch 2–150, lengths 33 to 1,000,001) vs independent single runs | 20/20 bit-identical |
 | Batched 2D vs single-image runs | Within ≤ 4.1e-5 (different paths: batched 2D uses the fallback). bior3.9 and coif5 batched outputs pass against PyWavelets |
 
-Pre-existing issue, not a regression: batched coif17 2D at batch 3, side 1024, forward exceeds the 2D tolerance against PyWavelets (2.98e-5 vs 2.1e-5). The baseline binary's output is bit-identical.
+Pre-existing issues, not regressions (the baseline output is bit-identical in both):
+- Batched coif17 2D at batch 3, side 1024: forward exceeds the 2D tolerance against PyWavelets (2.98e-5 vs 2.1e-5).
+- coif17 1D forward in `smooth` mode at lengths 1000, 4097 and 100,003: about 7.2e-5 to 8.8e-5 against fp64, vs a tolerance of 1.1e-5. Length 1,000,001 passes.
 
 ## Rejected, inconclusive and blocked proposals
 
@@ -191,9 +197,10 @@ Pre-existing issue, not a regression: batched coif17 2D at batch 3, side 1024, f
 
 ## Remaining checks and open items
 
-- The Python pytest targets in the handoff were not run: this build has no Python bindings. The campaign edge configs and the native probe above cover the same paths (odd lengths, odd and rectangular 2D, antireflect fallback, stick-native, batched).
+- The Python pytest targets in the handoff were not run: this build has no Python bindings. The campaign edge configs and the native probe above cover the same paths (odd lengths, odd and rectangular 2D, all eight 1D boundary modes, the antireflect 2D fallback, stick-native, batched).
 - Wormhole is not covered: no hardware. The flat paths are gated to `tt::ARCH::BLACKHOLE`. The shared fallback kernels touched by P1–P3 were exercised only on Blackhole.
 - Band tensors whose tiles-per-row is a power of two (for example side 8160 with bior3.9, 128 tiles per row) still read and write at power-of-two bank pitches. 8160 runs slower than 8224 (6.07 vs 5.80 ms forward). That layout belongs to the caller, so a fix would have to reorder accesses. Not in the matrix; not addressed.
+- 1D forward in `antireflect` mode runs on the flat path but about 2× slower than the other modes at 1,000,001 (coif17: 480 µs vs about 250 µs). Not investigated.
 - Residual bottlenecks:
   - 2D coif17 compute is bound by unpacker bandwidth.
   - 2D bior3.9 and coif5 are bound by the RISC-V deinterleave and interleave copies plus 64 B intermediate traffic: about 2× the DRAM-traffic floor at 3200.
