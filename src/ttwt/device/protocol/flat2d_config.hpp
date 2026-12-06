@@ -56,6 +56,13 @@ constexpr uint32_t kOddFrameDatum = 13;
 constexpr uint32_t kOddOffset = 14;
 constexpr uint32_t kOddBegin = 15;
 
+// Inverse intermediate: page stride between column blocks, in row-block pages. Kept odd so that
+// one image row's pages (one per column block) cycle through all DRAM banks; an even stride such
+// as H / 32 = 256 at H = 8192 puts every column block of a row in the same bank, 1 MiB apart.
+constexpr uint32_t im_row_block_stride(const uint32_t height, const uint32_t row_block) {
+  return ((height + row_block - 1U) / row_block) | 1U;
+}
+
 // Per-core runtime args of the reader and writer.
 constexpr uint32_t kArgInput0 = 0;  // forward: image; inverse: LL, LH, HL, HH at 0..3
 constexpr uint32_t kArgIntermediate = 4;

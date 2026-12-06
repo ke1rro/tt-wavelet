@@ -1231,7 +1231,13 @@ template <typename Scheme>
   io.outputs = {std::get<0>(outputs).buffer(), std::get<1>(outputs).buffer(),
                 std::get<2>(outputs).buffer(), std::get<3>(outputs).buffer()};
   io.im_pages = 2U * strips * 2U;
-  io.im_page_bytes = tt::div_up(H, 2U) * flat2d_config::kStripBytes;
+  // Column pages hold ceil(H / 2) strip rows. Their pitch is padded to an odd multiple of 1 KiB:
+  // at H = 4096 / 8192 the natural 128 / 256 KiB pitch puts the same rows of neighbouring pages in
+  // one DRAM bank row set, and concurrent strips then conflict (measured ~25% slower than 8224).
+  constexpr uint32_t kColumnPageGranule = 1024;
+  const uint32_t column_page_kib = tt::div_up(tt::div_up(H, 2U) * flat2d_config::kStripBytes,
+                                              kColumnPageGranule);
+  io.im_page_bytes = (column_page_kib | 1U) * kColumnPageGranule;
   return build_flat2d_workload(mesh_device, io, tensor_coords);
 }
 
@@ -1328,7 +1334,8 @@ template <typename Scheme>
   const uint32_t im_col_block = std::min<uint32_t>(16U, strips);
   io.geometry[flat2d_config::kImColBlock] = im_col_block;
   io.geometry[flat2d_config::kImRowBlock] = im_row_block;
-  io.im_pages = 2U * tt::div_up(strips, im_col_block) * tt::div_up(H, im_row_block);
+  io.im_pages =
+      2U * tt::div_up(strips, im_col_block) * flat2d_config::im_row_block_stride(H, im_row_block);
   io.im_page_bytes = im_row_block * im_col_block * flat2d_config::kStripBytes;
   return build_flat2d_workload(mesh_device, io, tensor_coords);
 }

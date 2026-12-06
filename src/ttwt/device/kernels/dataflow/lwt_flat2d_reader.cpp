@@ -258,7 +258,7 @@ ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32
   const uint32_t cbw = geom(cfg::kImColBlock);
   const uint32_t rb = geom(cfg::kImRowBlock);
   const uint32_t ncb = (geom(cfg::kStrips) + cbw - 1U) / cbw;
-  const uint32_t nrb = (H + rb - 1U) / rb;
+  const uint32_t nrb = cfg::im_row_block_stride(H, rb);
 #pragma GCC unroll 1
   for (uint32_t plane = 0; plane < 2U; ++plane) {
     const uint32_t begin = hword(plane == 0 ? cfg::kInitBegin0 : cfg::kInitBegin1);

@@ -137,7 +137,7 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
     const uint32_t row_bytes = cbw * cfg::kStripBytes;
     const uint32_t cb = s / cbw;
     const uint32_t col = (s - cb * cbw) * cfg::kStripBytes;
-    const uint32_t page0 = (p * ((S + cbw - 1U) / cbw) + cb) * ((H + rb - 1U) / rb);
+    const uint32_t page0 = (p * ((S + cbw - 1U) / cbw) + cb) * cfg::im_row_block_stride(H, rb);
     uint32_t n = out_begin;
 #pragma GCC unroll 1
     while (n < out_end) {
