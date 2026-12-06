@@ -6,8 +6,6 @@
 #include "ttwt/device/execution_observation.hpp"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -850,20 +848,8 @@ constexpr const char *kFlat2DReaderKernel = "dataflow/lwt_flat2d_reader.cpp";
 constexpr const char *kFlat2DWriterKernel = "dataflow/lwt_flat2d_writer.cpp";
 constexpr const char *kFlat2DComputeKernel = "compute/lwt_flat_compute.cpp";
 
-[[nodiscard]] uint32_t flat2d_env(const char *name, const uint32_t fallback) {
-  const char *value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return fallback;
-  }
-  return static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
-}
-
 [[nodiscard]] bool flat_2d_enabled(const tt::ARCH architecture) {
-  if (architecture != tt::ARCH::BLACKHOLE) {
-    return false;
-  }
-  const char *disable = std::getenv("TTWT_DISABLE_FLAT_2D");
-  return disable == nullptr || disable[0] == '\0' || disable[0] == '0';
+  return architecture == tt::ARCH::BLACKHOLE;
 }
 
 // Bytes of one frame set: two sets share a CB of 16 B pages (at most 65535 pages).
@@ -891,12 +877,11 @@ template <typename MakeRows>
                                                          const uint32_t height,
                                                          const uint32_t cores,
                                                          const uint64_t budget) {
-  const uint32_t forced = flat2d_env("TTWT_FLAT2D_ROWS", 0);
-  const uint32_t min_chunks = std::max<uint32_t>(1, flat2d_env("TTWT_FLAT2D_ROW_CHUNKS", 2));
-  const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * min_chunks));
-  // At most 8 rows unless forced: more, smaller chunks pipeline better (measured at 3200..10240).
-  for (const uint32_t rows : {16U, 8U, 4U, 2U, 1U}) {
-    if (forced != 0 ? rows != forced : ((rows > target || rows > 8U) && rows != 1U)) {
+  constexpr uint32_t kMinChunks = 2;
+  const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * kMinChunks));
+  // At most 8 rows: more, smaller chunks pipeline better than 16 (measured at 3200..10240).
+  for (const uint32_t rows : {8U, 4U, 2U, 1U}) {
+    if (rows > target && rows != 1U) {
       continue;
     }
     FlatAxisPlan plan = make_rows(rows);
@@ -915,14 +900,11 @@ template <typename MakeStrips>
                                                           const uint32_t cores,
                                                           const uint64_t budget,
                                                           const size_t granule) {
-  const uint32_t min_units = std::max<uint32_t>(1, flat2d_env("TTWT_FLAT2D_STRIP_UNITS", 2));
+  constexpr uint32_t kMinUnits = 2;
   const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, granule));
   // At least two y chunks: whole-height units pipeline poorly (measured at 5792).
   size_t chunks = std::max<size_t>(
-      2, tt::div_up(size_t{cores} * min_units, size_t{std::max<uint32_t>(1, strip_planes)}));
-  if (const uint32_t forced = flat2d_env("TTWT_FLAT2D_YCHUNKS", 0); forced != 0) {
-    chunks = forced;
-  }
+      2, tt::div_up(size_t{cores} * kMinUnits, size_t{std::max<uint32_t>(1, strip_planes)}));
   for (chunks = std::min(chunks, max_chunks);; ++chunks) {
     FlatAxisPlan plan = make_strips(tt::div_up(out_len, chunks));
     if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
@@ -972,10 +954,11 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
   std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
       mesh_device, active, "2D flat active core count exceeds the worker grid");
   const auto core_set = core_range_set(cores);
-  // Balanced item sets; a pass may have fewer items than cores. Interleaved (core k runs items
-  // k, k + cores, ...): at any time the cores work on neighbouring rows / strips, so their 64 B
-  // intermediate writes land in the same DRAM rows instead of ~items/cores rows apart.
-  const uint32_t interleave_mask = flat2d_env("TTWT_FLAT2D_INTERLEAVE", 2);  // DIAG: bit = pass
+  // Balanced item sets; a pass may have fewer items than cores. Pass 1 is interleaved (core k
+  // runs items k, k + cores, ...): at any time the cores work on neighbouring rows / strips, so
+  // their 64 B intermediate accesses land in the same DRAM rows instead of ~items/cores rows
+  // apart. Pass 0 stays contiguous (interleaving it measured slower for the inverse).
+  constexpr uint32_t interleave_mask = 0b10;  // bit = pass
   const auto partition = [&](const uint32_t items, const uint32_t interleave) {
     std::vector<CoreChunkWork> work;
     const uint32_t count = static_cast<uint32_t>(cores.size());
@@ -991,10 +974,8 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
   const auto item_stride = [&](const uint32_t pass) {
     return (interleave_mask >> pass & 1U) != 0 ? static_cast<uint32_t>(cores.size()) : 1U;
   };
-  // DIAG: TTWT_FLAT2D_SKIP=1/2 drops pass 0/1 work (invalid results; timing only).
-  const uint32_t skip_pass = flat2d_env("TTWT_FLAT2D_SKIP", 0);
-  const auto work0 = partition(skip_pass == 1 ? 0U : io.phase0_items, interleave_mask & 1U);
-  const auto work1 = partition(skip_pass == 2 ? 0U : io.phase1_items, interleave_mask & 2U);
+  const auto work0 = partition(io.phase0_items, interleave_mask & 1U);
+  const auto work1 = partition(io.phase1_items, interleave_mask & 2U);
 
   auto intermediate =
       wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages, io.im_page_bytes);
@@ -1076,30 +1057,6 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
                        {"LWT_INLINE_TERMINAL_SCALE", "1"}};
   }
   compute.defines.emplace_back("FLAT_PHASES", "2");
-  // Diagnostic only: TTWT_FLAT_ABLATE skips stages (4 compute routes, 256/512 reader pass 0/1,
-  // 1024/2048 writer pass 0/1). Results are invalid; never a benchmark configuration.
-  if (const char *ablate = std::getenv("TTWT_FLAT_ABLATE"); ablate != nullptr && ablate[0] != '\0') {
-    for (auto *kernel : {&reader, &writer, &compute}) {
-      kernel->defines.emplace_back("FLAT_ABLATE", ablate);
-    }
-  }
-  // DIAG: TTWT_FLAT_DEFINES="NAME=VALUE;NAME2" adds kernel defines.
-  if (const char *extra = std::getenv("TTWT_FLAT_DEFINES"); extra != nullptr) {
-    std::string list(extra);
-    size_t pos = 0;
-    while (pos < list.size()) {
-      const size_t end = std::min(list.find(';', pos), list.size());
-      const std::string item = list.substr(pos, end - pos);
-      const size_t eq = item.find('=');
-      if (!item.empty()) {
-        for (auto *kernel : {&reader, &writer, &compute}) {
-          kernel->defines.emplace_back(item.substr(0, eq),
-                                       eq == std::string::npos ? "1" : item.substr(eq + 1));
-        }
-      }
-      pos = end + 1;
-    }
-  }
   compute.defines.emplace_back("FLAT_PHASE0_STRIDE", std::to_string(io.phase0.sample_width));
   compute.defines.emplace_back("FLAT_PHASE1_STRIDE", std::to_string(io.phase1.sample_width));
   std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
@@ -1164,16 +1121,6 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
     compute_args.push_back(set_pages);
     compute_args.push_back(work1[index].chunk_count);
     compute.emplace_runtime_args(core, compute_args);
-  }
-  if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
-    std::fprintf(stderr,
-                 "ttwt flat2d: inverse=%d cores=%zu items=%u/%u rows=%u pitch=%u strips=%u "
-                 "ychunks=%u set_datums=%u (h %u v %u) blocks=%u/%u im=%ux%u\n",
-                 static_cast<int>(io.inverse), cores.size(), io.phase0_items, io.phase1_items,
-                 io.geometry[flat2d_config::kRowsPerChunk], io.geometry[flat2d_config::kRowPitch],
-                 io.geometry[flat2d_config::kStrips], io.geometry[flat2d_config::kVerticalChunks],
-                 set_datums, horizontal.total_datums, vertical.total_datums,
-                 io.phase0.block_count, io.phase1.block_count, io.im_pages, io.im_page_bytes);
   }
   descriptor.kernels.push_back(std::move(reader));
   descriptor.kernels.push_back(std::move(compute));
@@ -1330,10 +1277,6 @@ template <typename Scheme>
       },
       H, cores, budget);
   if (!rows || !cols || rows->chunk_count != 1) {
-    if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
-      std::fprintf(stderr, "ttwt flat2d: inverse plan unavailable rows=%d cols=%d\n",
-                   static_cast<int>(rows.has_value()), static_cast<int>(cols.has_value()));
-    }
     return std::nullopt;
   }
   constexpr size_t expected_routes = executable_step_count<InverseScheme>() - 2U;
@@ -1349,10 +1292,6 @@ template <typename Scheme>
     const uint32_t datum = words[stream == 0 ? flat_protocol::kInitDatum0 : flat_protocol::kInitDatum1];
     if ((datum - begin) % 16 != 0 || datum < begin % 16 ||
         tt::round_up(begin + length, 16U) > strips * flat2d_config::kStrip) {
-      if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
-        std::fprintf(stderr, "ttwt flat2d: inverse rows unsupported stream=%u begin=%u len=%u datum=%u strips=%u\n",
-                     stream, begin, length, datum, strips);
-      }
       return std::nullopt;
     }
   }
@@ -1384,10 +1323,9 @@ template <typename Scheme>
   // per output row; in a narrow block consecutive rows sit cbw * 64 B apart instead of a whole
   // image row, so their writes share DRAM rows. Pass 1 still reads every row run straight into
   // its frame. cbw = strips with one row per page is the plain row-major layout.
-  const uint32_t im_row_block = std::max<uint32_t>(1U, flat2d_env("TTWT_FLAT2D_IM_RB", 32));
-  const uint32_t im_col_block =  // one row per page: the writer's bank-grouped row-major path
-      im_row_block == 1U ? strips
-                         : std::clamp<uint32_t>(flat2d_env("TTWT_FLAT2D_IM_CBW", 16), 1U, strips);
+  // 32 x 16 measured best (column blocks of 2..8 and 64 strips were slower).
+  constexpr uint32_t im_row_block = 32;
+  const uint32_t im_col_block = std::min<uint32_t>(16U, strips);
   io.geometry[flat2d_config::kImColBlock] = im_col_block;
   io.geometry[flat2d_config::kImRowBlock] = im_row_block;
   io.im_pages = 2U * tt::div_up(strips, im_col_block) * tt::div_up(H, im_row_block);

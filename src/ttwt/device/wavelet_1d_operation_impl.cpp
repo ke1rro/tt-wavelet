@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstdio>
-#include <cstdlib>
 #include <optional>
 #include <cstdint>
 #include <memory>
@@ -1056,24 +1054,12 @@ constexpr uint32_t kFlatStagingBytes = 4U * 1024U + 256U;  // one 4 KiB DMA piec
 constexpr uint32_t kFlatReservedL1Bytes = 64U * 1024U;
 
 [[nodiscard]] bool flat_1d_enabled(const tt::ARCH architecture) {
-  if (architecture != tt::ARCH::BLACKHOLE) {
-    return false;
-  }
-  const char *disable = std::getenv("TTWT_DISABLE_FLAT_1D");
-  return disable == nullptr || disable[0] == '\0' || disable[0] == '0';
-}
-
-[[nodiscard]] uint32_t flat_env_u32(const char *name, const uint32_t fallback) {
-  const char *value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return fallback;
-  }
-  return static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+  return architecture == tt::ARCH::BLACKHOLE;
 }
 
 // Frame sets per core: 2 double-buffers chunks so reader, compute and writer overlap.
 [[nodiscard]] uint32_t flat_frame_sets() {
-  return std::clamp<uint32_t>(flat_env_u32("TTWT_FLAT_SETS", 2), 1, 2);
+  return 2;
 }
 
 // Minimum chunks per core: more chunks shorten the pipeline fill/drain of the double-buffered
@@ -1084,7 +1070,7 @@ constexpr uint32_t kFlatReservedL1Bytes = 64U * 1024U;
 [[nodiscard]] uint32_t flat_chunks_per_core(const uint32_t sets, const bool inverse,
                                             const size_t samples_per_core) {
   if (sets < 2) {
-    return std::max<uint32_t>(1, flat_env_u32("TTWT_FLAT_CHUNKS_PER_CORE", 1));
+    return 1;
   }
   constexpr uint32_t kMinChunks = 8;
   constexpr size_t kInverseChunkSamples = 8192;
@@ -1092,7 +1078,7 @@ constexpr uint32_t kFlatReservedL1Bytes = 64U * 1024U;
       inverse ? static_cast<uint32_t>(std::max<size_t>(
                     kMinChunks, tt::div_up(samples_per_core, kInverseChunkSamples)))
               : kMinChunks;
-  return std::max<uint32_t>(1, flat_env_u32("TTWT_FLAT_CHUNKS_PER_CORE", policy));
+  return policy;
 }
 
 [[nodiscard]] uint64_t flat_frames_budget(const uint32_t available_l1_bytes) {
@@ -1212,37 +1198,6 @@ struct FlatProgramInputs {
         {"LWT_SCHEME_TYPE", io.scheme_type},
         {"LWT_INLINE_TERMINAL_SCALE", "1"},
     };
-  }
-  // Diagnostic only (not a benchmark configuration): TTWT_FLAT_ABLATE bitmask skips
-  // 1 reader DRAM init, 2 writer DRAM output, 4 compute routes, 8 SFPU stencil.
-  if (const char *ablate = std::getenv("TTWT_FLAT_ABLATE"); ablate != nullptr && ablate[0] != '\0') {
-    for (auto *kernel : {&reader_descriptor, &writer_descriptor, &compute_descriptor}) {
-      kernel->defines.emplace_back("FLAT_ABLATE", ablate);
-    }
-  }
-  // Diagnostic only: TTWT_FLAT_DEFINES="NAME=VALUE;NAME2=VALUE2" adds kernel defines.
-  if (const char *extra = std::getenv("TTWT_FLAT_DEFINES"); extra != nullptr) {
-    std::string list(extra);
-    size_t pos = 0;
-    while (pos < list.size()) {
-      const size_t end = std::min(list.find(';', pos), list.size());
-      const std::string item = list.substr(pos, end - pos);
-      const size_t eq = item.find('=');
-      if (!item.empty()) {
-        for (auto *kernel : {&reader_descriptor, &writer_descriptor, &compute_descriptor}) {
-          kernel->defines.emplace_back(item.substr(0, eq),
-                                       eq == std::string::npos ? "1" : item.substr(eq + 1));
-        }
-      }
-      pos = end + 1;
-    }
-  }
-  if (std::getenv("TTWT_FLAT_DEBUG") != nullptr) {
-    std::fprintf(stderr,
-                 "ttwt flat: inverse=%d sets=%u chunks_per_sample=%u cores=%zu frame=%u "
-                 "blocks=%u total_datums=%u routes=%zu\n",
-                 static_cast<int>(io.inverse), sets, chunks_per_sample, work.size(),
-                 flat.frame_elements, flat.block_count, flat.total_datums, flat.routes.size());
   }
   add_runtime_resource_include_path(compute_descriptor);
   compute_descriptor.config = tt::tt_metal::ComputeConfigDescriptor{

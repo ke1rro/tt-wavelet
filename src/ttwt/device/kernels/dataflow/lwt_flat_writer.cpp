@@ -227,7 +227,6 @@ void kernel_main() {
 
     done_buffer.wait_front(1);
     const uint32_t frames_addr = frames_base + (sets > 1 ? (local_chunk & 1U) * set_bytes : 0U);
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 2))
     if constexpr (inverse) {
       // Indexed by split index: element s lives at frame offset (offset + s - begin).
       const uint32_t even_addr =
@@ -248,7 +247,6 @@ void kernel_main() {
       // The frames may be refilled once the writes have read them; acks are awaited at the end.
       noc_async_writes_flushed();
     }
-#endif
     done_buffer.pop_front(1);
     if (local_chunk + sets < chunk_count) {
       free_buffer.reserve_back(1);

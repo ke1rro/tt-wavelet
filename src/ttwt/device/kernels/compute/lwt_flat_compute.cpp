@@ -58,11 +58,7 @@ constexpr uint32_t kBlockPages = 256;
 constexpr uint32_t kSourceBPageOffset = 4;
 constexpr bool kInlineTerminalScale = LWT_INLINE_TERMINAL_SCALE != 0;
 constexpr bool kInlineInverseScale = ILWT_INLINE_INVERSE_SCALE != 0;
-#if defined(FLAT_ABLATE) && (FLAT_ABLATE & 64)
-constexpr bool kFlatAlignedTaps = false;  // diagnostic: force the rotate-based stencil
-#else
 constexpr bool kFlatAlignedTaps = true;
-#endif
 
 static_assert(kDstSourceB <
                   get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
@@ -202,14 +198,6 @@ __attribute__((noinline)) void flat_route_end(const FlatTokens &tokens, const bo
   cb_push_back(cb, 1);
 }
 
-#ifndef FLAT_PIPELINED_UNPACK
-#define FLAT_PIPELINED_UNPACK 1
-#endif
-// SFPLOADMACRO aligned taps (result in DEST tile K).
-#ifndef FLAT_LM_TAPS
-#define FLAT_LM_TAPS 1
-#endif
-
 // Pipelined unpack-to-DEST for the aligned-tap blocks. The LLK unpack-to-DEST hands every tile
 // through MATH (MATH drains its pipe, SFPU included, mails the DEST index, then waits for the
 // unpack), so the unpacker idles while the SFPU runs and vice versa. Here the unpacker fills one
@@ -229,7 +217,6 @@ constexpr uint32_t kSemUnpacked = ckernel::semaphore::UNPACK_MATH_DONE;
 // Once per kernel, before any route: UNPACK seeds both semaphores, MATH waits until it has.
 // PACK posts kSemHalfFree only after packing a block, which already follows UNPACK's init.
 inline void flat_pipeline_startup() {
-#if FLAT_PIPELINED_UNPACK
 #if defined(TRISC_UNPACK)
   ckernel::tensix_sync();
   TTI_SEMINIT(2, 2, ckernel::semaphore::t6_sem(kSemHalfFree));
@@ -238,7 +225,6 @@ inline void flat_pipeline_startup() {
   ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, 1);
 #elif defined(TRISC_MATH)
   (void)ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
-#endif
 #endif
 }
 
@@ -267,9 +253,7 @@ ALWI void flat_unpack_dest_tile(const uint32_t l1_address, const uint32_t dest_a
                 ckernel::semaphore::t6_sem(kSemHalfFree), p_stall::STALL_ON_ZERO);
     TTI_SEMGET(ckernel::semaphore::t6_sem(kSemHalfFree));
   }
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 65536))
   ckernel::ckernel_template::run();
-#endif
   ckernel::t6_semaphore_get(ckernel::semaphore::UNPACK_SYNC);
   ckernel::unpacker::switch_config_context(unp_cfg_context);
 }
@@ -277,7 +261,8 @@ ALWI void flat_unpack_dest_tile(const uint32_t l1_address, const uint32_t dest_a
 
 // block_count blocks of "base += sum_j h_j * tap_j" (aligned taps): tap j of block b is the tile
 // at tap_page[j] + b * kBlockPages unpacked from datum tap_x[j]; the base is base_page0 + b *
-// kBlockPages and is packed back in place. PostScalePacked != 0 scales the base before packing.
+// kBlockPages; the updated base (computed in DEST tile K) is packed back in place. PostScalePacked
+// != 0 scales it before packing.
 // Out of line on every thread (one copy per K and post scale): inlined into each of the ~100
 // coif17 2D routes it overflows the kernel config buffer.
 template <uint32_t K, uint32_t PostScalePacked>
@@ -285,14 +270,8 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
                               uint32_t (&tap_page)[3], const uint32_t (&tap_x)[3],
                               const uint32_t base_page0, const uint32_t block_count) {
   copy_init(cb_frames);
-#if FLAT_LM_TAPS
   flat_lm_taps_init<K>();
   constexpr uint32_t kOut = K;  // the macro taps store the result over the last tap
-#else
-  flat_taps_init();
-  constexpr uint32_t kOut = kDstBase;
-#endif
-#if FLAT_PIPELINED_UNPACK
 #if defined(TRISC_UNPACK)
   const uint32_t operand_id = get_operand_id(cb_frames);
   const uint32_t l1_base = get_local_cb_interface(operand_id).fifo_rd_ptr - 1;
@@ -337,13 +316,7 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
       }
     }
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 8))
-#if FLAT_LM_TAPS
     flat_lm_taps_tile<K>(h_coeffs);
-#else
-    flat_taps_tile<K>(h_coeffs);
-#endif
-#endif
     if constexpr (PostScalePacked != 0) {
       scale_tile(kOut, PostScalePacked);
     }
@@ -353,9 +326,7 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
   uint32_t base_page = base_page0;
   for (uint32_t block = 0; block < block_count; ++block) {
     tile_regs_wait();
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 131072))
     pack_tile<true>(kOut, cb_frames, base_page);
-#endif
     // tile_regs_release() without its ZEROACC: every block rewrites all of its DEST tiles, and
     // with no ZEROACC in flight no unpack write can lose its DstRowValid update.
     TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::PACK);
@@ -363,33 +334,6 @@ __attribute__((noinline)) void run_flat_tap_blocks(const uint32_t cb_frames, con
     TTI_SEMPOST(ckernel::semaphore::t6_sem(kSemHalfFree));
     ckernel::packer::flip_packer_dest_offset_id();
     ckernel::packer::select_packer_dest_registers<DST_SYNC_MODE>();
-    base_page += kBlockPages;
-  }
-#endif
-#else
-  uint32_t base_page = base_page0;
-  for (uint32_t block = 0; block < block_count; ++block) {
-    tile_regs_acquire();
-#pragma GCC unroll 3
-    for (uint32_t j = 0; j < K; ++j) {
-      UNPACK(TT_SETADCXX(p_setadc::UNP_A, tap_x[j] + 255U, tap_x[j]));
-      copy_tile(cb_frames, tap_page[j], 1 + j);
-      tap_page[j] += kBlockPages;
-    }
-    UNPACK(TTI_SETADCXX(p_setadc::UNP_A, 255, 0));
-    copy_tile(cb_frames, base_page, kDstBase);
-#if FLAT_LM_TAPS
-    flat_lm_taps_tile<K>(h_coeffs);
-#else
-    flat_taps_tile<K>(h_coeffs);
-#endif
-    if constexpr (PostScalePacked != 0) {
-      scale_tile(kOut, PostScalePacked);
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile<true>(kOut, cb_frames, base_page);
-    tile_regs_release();
     base_page += kBlockPages;
   }
 #endif
@@ -407,9 +351,6 @@ run_flat_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t
                 "Predict/update steps must have at least one coefficient");
   static_assert(K <= device_protocol::kStepCoeffCapacity,
                 "Step coefficient count exceeds device capacity");
-#if defined(FLAT_ABLATE) && (FLAT_ABLATE & 4)
-  return;
-#endif
   if constexpr (Aligned) {
     static_assert(K >= 1 && K <= 3 && !ScaleSource && !ScaleBase, "aligned-tap path contract");
     // Tap j multiplies x[s + 16 + n - j] into output n: unpack it pre-shifted into DEST 1 + j.
@@ -431,9 +372,7 @@ run_flat_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t
   uint32_t source_page = source_datum0 >> 2;
   uint32_t base_page = base_page0;
   copy_init(cb_frames);
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 8))
   hstencil_init();
-#endif
   for (uint32_t block = 0; block < block_count; ++block) {
     tile_regs_acquire();
     UNPACK(TT_SETADCXX(p_setadc::UNP_A, source_x + 255U, source_x));
@@ -442,10 +381,8 @@ run_flat_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, 255, 0));
     copy_tile(cb_frames, base_page, kDstBase);
 
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 8))
     hstencil_plus_base_flat_tile<K, ScaleSource, ScaleBase, SourceScalePacked, BaseScalePacked>(
         h_coeffs, kDstSourceA, kDstSourceB, kDstBase);
-#endif
     if constexpr (InlineTerminalScale) {
       scale_tile(kDstBase, TerminalScalePacked);
     }
@@ -468,9 +405,6 @@ run_flat_aligned_group(const uint32_t cb_frames, const std::array<uint32_t, K> h
                        const uint32_t base_page0, const uint32_t source_datum0,
                        const uint32_t block_count) {
   static_assert(K >= 1 && K <= 3, "aligned-tap group holds 1..3 taps");
-#if defined(FLAT_ABLATE) && (FLAT_ABLATE & 4)
-  return;
-#endif
   uint32_t tap_page[3] = {0, 0, 0};
   uint32_t tap_x[3] = {0, 0, 0};
 #pragma GCC unroll 3

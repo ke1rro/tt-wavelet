@@ -148,7 +148,6 @@ ALWI void initialize_flat_forward(const InputAccessor &input, const uint32_t eve
             uint32_t *__restrict e = even_out + piece * piece_pairs;
             uint32_t *__restrict o = odd_out + piece * piece_pairs;
             uint32_t k = 0;
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 16))
             for (; k + 8U <= pairs; k += 8U) {
               const uint32_t *q = in + 2U * k;
               const uint32_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
@@ -164,7 +163,6 @@ ALWI void initialize_flat_forward(const InputAccessor &input, const uint32_t eve
               e[k] = in[2U * k];
               o[k] = in[2U * k + 1U];
             }
-#endif
           });
       split_index = fast_end - 1U;  // the loop increment resumes at fast_end
       continue;
@@ -228,7 +226,6 @@ ALWI void initialize_flat_inverse(const uint32_t staging_addr, const InputAccess
           const uint32_t *__restrict in = reinterpret_cast<const uint32_t *>(src) + skip;
           uint32_t *__restrict dst = reinterpret_cast<uint32_t *>(output_addr) + index;
           uint32_t j = 0;
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 16))
           for (; j + 8U <= n; j += 8U) {
             const uint32_t v0 = in[j], v1 = in[j + 1], v2 = in[j + 2], v3 = in[j + 3];
             const uint32_t v4 = in[j + 4], v5 = in[j + 5], v6 = in[j + 6], v7 = in[j + 7];
@@ -238,7 +235,6 @@ ALWI void initialize_flat_inverse(const uint32_t staging_addr, const InputAccess
           for (; j < n; ++j) {
             dst[j] = in[j];
           }
-#endif
         });
     return;
   }
@@ -309,7 +305,6 @@ void kernel_main() {
     const uint32_t addr1 = frames_addr + chunk[kInitDatum1] * sizeof(float);
     config_buffer.pop_front(1);
 
-#if !(defined(FLAT_ABLATE) && (FLAT_ABLATE & 1))
     if constexpr (inverse) {
       const auto input1 = TensorAccessor(input1_args, input1_or_length, input_page_size);
       const uint32_t coefficient_length = input_length_or_left_pad;
@@ -324,7 +319,6 @@ void kernel_main() {
                                              left_pad, begin0, length0, begin1, length1, input_page,
                                              input_page_size, staging_addr, staging_bytes);
     }
-#endif
     ready_buffer.reserve_back(1);
     ready_buffer.push_back(1);
   }

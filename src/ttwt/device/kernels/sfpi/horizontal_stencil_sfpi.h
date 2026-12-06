@@ -235,13 +235,12 @@ inline void _horizontal_stencil_plus_base_flat(const uint32_t h_packed[K], const
   TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
 }
 
-// Aligned-tap flat variant (Blackhole, K <= 3): tap j's source is unpacked into DEST tile 1 + j
+// Aligned-tap flat stencil (Blackhole, K <= 3): tap j's source is unpacked into DEST tile 1 + j
 // already shifted so that its element n is the sample tap j multiplies for output n. Every tap is
 // then lane-aligned with the base tile 0, so a tile is 32 groups of 32 lanes of
-// "base += sum_j h_j * tap_j" with no cross-lane movement. Coefficients live in LREGs for the
-// whole tile; the 2-group body is recorded once into the REPLAY buffer and replayed 16 times
-// (ADDR_MOD_6 advances the DEST counter by one group pair). SFPMAD results are interlocked by
-// hardware on Blackhole (SFPMAD.md), so no NOPs are needed.
+// "base + sum_j h_j * tap_j" with no cross-lane movement. Coefficients live in LREGs for the whole
+// tile; the 2-group body is recorded once into the REPLAY buffer and replayed 16 times (ADDR_MOD_6
+// advances the DEST counter by one group pair).
 inline void _flat_aligned_taps_init() {
   _init_sfpu_config_reg();
   addr_mod_t{.dest = {.incr = 0}}.set(ADDR_MOD_7);
@@ -250,88 +249,9 @@ inline void _flat_aligned_taps_init() {
   TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
 }
 
-template <uint8_t K, uint32_t J>
-inline void _flat_tap_load_pair() {
-  constexpr uint32_t kTap = 64 * (1 + J);  // DEST rows per FP32 32x32 tile
-  TTI_SFPLOAD(2 * J, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, kTap);
-  TTI_SFPLOAD(2 * J + 1, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, kTap + 2);
-}
-
-template <uint8_t K, uint32_t J>
-inline void _flat_tap_mad_pair() {
-  TTI_SFPMAD(2 * J, 8 - K + J, p_sfpu::LREG4, p_sfpu::LREG4, 0);
-  TTI_SFPMAD(2 * J + 1, 8 - K + J, p_sfpu::LREG5, p_sfpu::LREG5, 0);
-}
-
-template <uint32_t J>
-inline void _flat_tap3_step() {
-  constexpr uint32_t kTap = 64 * (1 + J);
-  TTI_SFPLOAD(p_sfpu::LREG0, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, kTap);
-  TTI_SFPLOAD(p_sfpu::LREG1, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, kTap + 2);
-  TTI_SFPMAD(p_sfpu::LREG0, 5 + J, p_sfpu::LREG3, p_sfpu::LREG3, 0);
-  TTI_SFPMAD(p_sfpu::LREG1, 5 + J, p_sfpu::LREG4, p_sfpu::LREG4, 0);
-}
-
-template <uint8_t K>
-inline void _flat_aligned_taps_body() {
-  if constexpr (K <= 2) {
-    // Y: LREG4/5, tap j groups a/b: LREG(2j)/LREG(2j+1), coefficient j: LREG(8-K+j).
-    TTI_SFPLOAD(p_sfpu::LREG4, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, 0);
-    TTI_SFPLOAD(p_sfpu::LREG5, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, 2);
-    _flat_tap_load_pair<K, 0>();
-    if constexpr (K == 2) {
-      _flat_tap_load_pair<K, 1>();
-    }
-    _flat_tap_mad_pair<K, 0>();
-    if constexpr (K == 2) {
-      _flat_tap_mad_pair<K, 1>();
-    }
-    TTI_SFPSTORE(p_sfpu::LREG4, sfpi::SFPSTORE_MOD0_FMT_FP32, ADDR_MOD_7, 0);
-    TTI_SFPSTORE(p_sfpu::LREG5, sfpi::SFPSTORE_MOD0_FMT_FP32, ADDR_MOD_6, 2);
-  } else {
-    // K == 3: Y: LREG3/4, coefficients LREG5..7, taps stream through LREG0/1.
-    TTI_SFPLOAD(p_sfpu::LREG3, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, 0);
-    TTI_SFPLOAD(p_sfpu::LREG4, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_7, 2);
-    _flat_tap3_step<0>();
-    _flat_tap3_step<1>();
-    _flat_tap3_step<2>();
-    TTI_SFPSTORE(p_sfpu::LREG3, sfpi::SFPSTORE_MOD0_FMT_FP32, ADDR_MOD_7, 0);
-    TTI_SFPSTORE(p_sfpu::LREG4, sfpi::SFPSTORE_MOD0_FMT_FP32, ADDR_MOD_6, 2);
-  }
-}
-
-template <uint8_t K>
-inline void _flat_aligned_taps(const uint32_t h_packed[K]) {
-  static_assert(K >= 1 && K <= 3, "aligned-tap flat stencil supports 1..3 taps");
-  constexpr uint32_t kBodyLength = K <= 2 ? 4 + 4 * K : 16;
-  math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
-  TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
-#pragma GCC unroll 3
-  for (uint32_t j = 0; j < K; ++j) {
-    TT_SFPLOADI(8 - K + j, sfpi::SFPLOADI_MOD0_UPPER, h_packed[j] >> 16);
-    TT_SFPLOADI(8 - K + j, sfpi::SFPLOADI_MOD0_LOWER, h_packed[j] & 0xFFFF);
-  }
-#if defined(FLAT_ABLATE) && (FLAT_ABLATE & 32)
-#pragma GCC unroll 1
-  for (uint32_t pair = 0; pair < 16; ++pair) {
-    _flat_aligned_taps_body<K>();
-  }
-#else
-  // Record (and execute) the first group pair, then replay the remaining 15.
-  TTI_REPLAY(0, kBodyLength, 1, 1);
-  _flat_aligned_taps_body<K>();
-#pragma GCC unroll 1
-  for (uint32_t pair = 1; pair < 16; ++pair) {
-    TTI_REPLAY(0, kBodyLength, 0, 0);
-  }
-#endif
-  math::clear_dst_reg_addr();
-  TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
-}
-
-// SFPLOADMACRO form of the aligned taps: every tap load also schedules its SFPMAD (and the last
-// one the store), so a group of 32 lanes costs K + 1 issued instructions instead of 4 + 2K (K=3:
-// one extra NOP). The chain is base -> + h0*t0 -> + h1*t1 [-> + h2*t2], each MAD writing the tap
+// The taps run as an SFPLOADMACRO schedule: every tap load also schedules its SFPMAD (and the
+// last one the store), so a group of 32 lanes costs K + 1 issued instructions (K = 3: one extra
+// NOP) where plain issue needs 4 + 2K. The chain is base -> + h0*t0 -> + h1*t1 [-> + h2*t2], each MAD writing the tap
 // register it just loaded; the result is stored over the last tap, so DEST tile K holds the output.
 // A scheduled MAD's VA and VC come from its instruction template, so K <= 2 runs the pair's two
 // groups as two register sets (an odd load address selects LREG4..7) with four templates; K = 3
@@ -496,13 +416,6 @@ inline void hstencil_plus_base_flat_tile(std::array<uint32_t, K> h_packed, const
   MATH((ckernel::sfpu::_horizontal_stencil_plus_base_flat<K, ScaleSource, ScaleBase,
                                                           SourceScalePacked, BaseScalePacked>(
       h_packed.data(), source_a, source_b, base)));
-}
-
-inline void flat_taps_init() { MATH((ckernel::sfpu::_flat_aligned_taps_init())); }
-
-template <uint8_t K>
-inline void flat_taps_tile(std::array<uint32_t, K> h_packed) {
-  MATH((ckernel::sfpu::_flat_aligned_taps<K>(h_packed.data())));
 }
 
 // SFPLOADMACRO taps: the result lands in DEST tile K (over the last tap), not in the base tile.

@@ -303,10 +303,6 @@ void kernel_main() {
     }
     done.wait_front(1);
     const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
-#if defined(FLAT_ABLATE)
-    if ((FLAT_ABLATE & (local < phase0_count ? 1024 : 2048)) != 0) {
-    } else
-#endif
     if (local < phase0_count) {
       const uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
       if constexpr (inverse) {

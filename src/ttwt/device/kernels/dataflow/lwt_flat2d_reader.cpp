@@ -357,13 +357,6 @@ void kernel_main() {
       free_buffer.pop_front(1);
     }
     const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
-#if defined(FLAT_ABLATE)
-    if ((FLAT_ABLATE & (local < phase0_count ? 256 : 512)) != 0) {
-      ready.reserve_back(1);
-      ready.push_back(1);
-      continue;
-    }
-#endif
     if (local < phase0_count) {
       const uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
       if constexpr (inverse) {
