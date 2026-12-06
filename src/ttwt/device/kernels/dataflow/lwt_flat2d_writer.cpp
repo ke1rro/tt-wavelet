@@ -33,13 +33,21 @@ ALWI uint32_t vword(const uint32_t chunk, const uint32_t index) {
 }
 ALWI uint32_t min_u32(const uint32_t a, const uint32_t b) { return a < b ? a : b; }
 
+// Splits a pass item into its image (returned) and the item within that image.
+ALWI uint32_t take_image(uint32_t &item, const uint32_t items_per_image) {
+  const uint32_t image = item / items_per_image;
+  item -= image * items_per_image;
+  return image;
+}
+
 // Forward pass 0: row y of the x approximation (plane 0) and detail (plane 1) goes to strip s of
 // its plane at column page (p * S + s) * 2 + (y & 1), strip row y >> 1. The chunk's rows of one
 // parity are consecutive strip rows, so each (plane, parity, strip) is written as a run of
 // consecutive 64 B pieces (DRAM row locality). Columns advance by 2 per strip, so strips s, s + P,
 // s + 2P, ... (P = banks / gcd(banks, 2)) share a bank and one stateful NoC setup.
 template <typename ImAccessor>
-ALWI void forward_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk) {
+ALWI void forward_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk,
+                       const uint32_t im_base) {
   constexpr uint32_t kPeriod = (NUM_DRAM_BANKS % 2U == 0U) ? NUM_DRAM_BANKS / 2U : NUM_DRAM_BANKS;
   constexpr uint32_t kPagesPerStep = 2U * kPeriod / NUM_DRAM_BANKS;
   const uint32_t H = geom(cfg::kHeight);
@@ -63,7 +71,7 @@ ALWI void forward_rows(const ImAccessor &im, const uint32_t frames, const uint32
       }
       const uint32_t rows = (nr - r0 + 1U) / 2U;
       const uint32_t src0 = frames + 4U * (final_datum[plane] + r0 * pitch);
-      const uint32_t column = plane * S * 2U + parity;
+      const uint32_t column = im_base + plane * S * 2U + parity;
       const uint32_t row_offset = ((y0 + r0) >> 1) * cfg::kStripBytes;
 #pragma GCC unroll 1
       for (uint32_t g = 0; g < groups; ++g) {
@@ -92,14 +100,14 @@ ALWI void forward_rows(const ImAccessor &im, const uint32_t frames, const uint32
 // Forward pass 1: strip s of x plane p, y-final streams -> band tiles (16 strip rows per face).
 template <typename BandAccessor>
 ALWI void write_band_strip(const BandAccessor &band, const uint32_t src0, const uint32_t s,
-                           const uint32_t begin, const uint32_t length) {
+                           const uint32_t begin, const uint32_t length, const uint32_t page_base) {
   const uint32_t ctx = geom(cfg::kBandTilesPerRow);
   const uint32_t end = begin + length;
   uint32_t k = begin;
   while (k < end) {
     const uint32_t q = k % 16U;
     const uint32_t n = min_u32(16U - q, end - k);
-    const uint32_t page = (k / 32U) * ctx + (s >> 1);
+    const uint32_t page = page_base + (k / 32U) * ctx + (s >> 1);
     const uint32_t offset = (2U * ((k % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
     noc_async_write(src0 + (k - begin) * cfg::kStripBytes, band.get_noc_addr(page, offset),
                     n * cfg::kStripBytes);
@@ -112,7 +120,8 @@ ALWI void write_band_strip(const BandAccessor &band, const uint32_t src0, const 
 // 64 B DRAM reads, which cost far more than 64 B writes.) Rows n, n + B, n + 2B, ... (B banks)
 // share a bank and one stateful NoC setup.
 template <typename ImAccessor>
-ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit) {
+ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit,
+                        const uint32_t im_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t lpy = geom(cfg::kLeftPadY);
   const uint32_t S = geom(cfg::kStrips);
@@ -137,7 +146,7 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
     const uint32_t row_bytes = cbw * cfg::kStripBytes;
     const uint32_t cb = s / cbw;
     const uint32_t col = (s - cb * cbw) * cfg::kStripBytes;
-    const uint32_t page0 = (p * ((S + cbw - 1U) / cbw) + cb) * cfg::im_row_block_stride(H, rb);
+    const uint32_t page0 = im_base + (p * ((S + cbw - 1U) / cbw) + cb) * cfg::im_row_block_stride(H, rb);
     uint32_t n = out_begin;
 #pragma GCC unroll 1
     while (n < out_end) {
@@ -163,7 +172,7 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
 #pragma GCC unroll 1
   for (uint32_t g = 0; g < groups; ++g) {
     uint32_t n = out_begin + g;
-    const uint64_t first = im.get_noc_addr(p * H + n, column);
+    const uint64_t first = im.get_noc_addr(im_base + p * H + n, column);
     noc_async_write_one_packet_set_state(first, cfg::kStripBytes);
     uint32_t dst = static_cast<uint32_t>(first);
 #pragma GCC unroll 1
@@ -198,7 +207,7 @@ ALWI void interleave8(const uint32_t out_addr, const uint32_t first_addr, const 
 // halves; each holds whole tiles as [face column 0 rows][face column 1 rows].
 template <typename ImageAccessor>
 ALWI void inverse_rows(const ImageAccessor &image, const uint32_t frames, const uint32_t staging,
-                       const uint32_t staging_bytes, const uint32_t chunk) {
+                       const uint32_t staging_bytes, const uint32_t chunk, const uint32_t page_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t Wt = geom(cfg::kImageTilesPerRow);
   const uint32_t R = geom(cfg::kRowsPerChunk);
@@ -244,7 +253,7 @@ ALWI void inverse_rows(const ImageAccessor &image, const uint32_t frames, const 
     }
     set_l1_data_cache<false>();
     for (uint32_t t = 0; t < count; ++t) {
-      const uint32_t page = ty * Wt + tx0 + t;
+      const uint32_t page = page_base + ty * Wt + tx0 + t;
       const uint32_t src = buffer + t * tile_bytes;
       if (nr == 16U) {
         noc_async_write(src, image.get_noc_addr(page, 2U * h * cfg::kFaceBytes), tile_bytes);
@@ -304,16 +313,18 @@ void kernel_main() {
     done.wait_front(1);
     const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
     if (local < phase0_count) {
-      const uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
+      uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
+      const uint32_t im_base = take_image(item, geom(cfg::kItemsPerImage0)) * geom(cfg::kImPagesPerImage);
       if constexpr (inverse) {
-        inverse_strip(im, frames, item);
+        inverse_strip(im, frames, item, im_base);
       } else {
-        forward_rows(im, frames, item);
+        forward_rows(im, frames, item, im_base);
       }
     } else {
-      const uint32_t item = phase1_begin + (local - phase0_count) * geom(cfg::kItemStride1);
+      uint32_t item = phase1_begin + (local - phase0_count) * geom(cfg::kItemStride1);
+      const uint32_t image = take_image(item, geom(cfg::kItemsPerImage1));
       if constexpr (inverse) {
-        inverse_rows(out0, frames, staging, staging_bytes, item);
+        inverse_rows(out0, frames, staging, staging_bytes, item, image * geom(cfg::kImagePages));
       } else {
         const uint32_t S = geom(cfg::kStrips);
         const uint32_t nyc = geom(cfg::kVerticalChunks);
@@ -324,10 +335,11 @@ void kernel_main() {
         const uint32_t begin = vword(yc, cfg::kOutBegin);
         const uint32_t length = vword(yc, cfg::kOutLength);
         // x plane 0 (approximation): y approximation -> LL, y detail -> HL; plane 1: LH, HH.
+        const uint32_t band_base = image * geom(cfg::kBandPages);
         write_band_strip(p == 0 ? out0 : out1, frames + 4U * vword(yc, cfg::kFinalEvenDatum), s,
-                         begin, length);
+                         begin, length, band_base);
         write_band_strip(p == 0 ? out2 : out3, frames + 4U * vword(yc, cfg::kFinalOddDatum), s,
-                         begin, length);
+                         begin, length, band_base);
       }
     }
     // The frames may be refilled once the writes have read them; acks are awaited later.

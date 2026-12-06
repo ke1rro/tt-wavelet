@@ -929,6 +929,8 @@ struct Flat2DProgram {
   std::array<tt::tt_metal::Buffer *, 4> outputs{};
   uint32_t im_pages{0};
   uint32_t im_page_bytes{0};
+  // Forward x/y extension mode (the inverse reads coefficients and extends nothing).
+  BoundaryMode boundary_mode{BoundaryMode::kSymmetric};
 };
 
 [[nodiscard]] std::vector<uint32_t> flat2d_route_table(const FlatAxisPlan &plan) {
@@ -1008,6 +1010,7 @@ build_flat2d_workload(tt::tt_metal::distributed::MeshDevice &mesh_device, const 
   tt::tt_metal::TensorAccessorArgs(*io.inputs[0]).append_to(reader_compile);
   tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(reader_compile);
   reader_compile.push_back(io.im_page_bytes);
+  reader_compile.push_back(static_cast<uint32_t>(io.boundary_mode));
   std::vector<uint32_t> writer_compile = {
       kFlat2DDoneCb, kFlat2DFreeCb, kFlat2DFramesCb, kFlat2DWriterStagingCb,
       kFlat2DWriterStagingBytes, static_cast<uint32_t>(io.inverse), kFlat2DSemArrive};
@@ -1143,12 +1146,11 @@ template <typename Scheme>
     std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> &outputs,
     const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   auto &mesh_device = *tensor_args.input.device();
-  if (!flat_2d_enabled(mesh_device.arch()) ||
-      operation_attributes.boundary_mode != BoundaryMode::kSymmetric) {
+  if (!flat_2d_enabled(mesh_device.arch())) {
     return std::nullopt;
   }
   const Logical2DShape shape = logical_2d_shape(tensor_args.input, "2D DWT input");
-  if (shape.batch_count != 1 || !dram_interleaved(tensor_args.input) ||
+  if (!dram_interleaved(tensor_args.input) ||
       !dram_interleaved(std::get<0>(outputs)) || !dram_interleaved(std::get<1>(outputs)) ||
       !dram_interleaved(std::get<2>(outputs)) || !dram_interleaved(std::get<3>(outputs))) {
     return std::nullopt;
@@ -1168,9 +1170,10 @@ template <typename Scheme>
   const Logical2DShape band = logical_2d_shape(std::get<0>(outputs), "2D DWT LL output");
   const uint32_t cx = checked_u32(x_plan.output_length, "2D flat cx");
   const uint32_t cy = checked_u32(y_plan.output_length, "2D flat cy");
-  if (band.height != cy || band.width != cx) {
+  if (band.height != cy || band.width != cx || band.batch_count != shape.batch_count) {
     return std::nullopt;
   }
+  const uint32_t images = checked_u32(shape.batch_count, "2D flat batch");
   const uint64_t budget = flat2d_set_budget(operation_attributes.available_l1_bytes);
   const uint32_t cores = wavelet_program_utils::worker_core_count(
       mesh_device, "2D wavelet transforms require at least one worker core");
@@ -1210,8 +1213,11 @@ template <typename Scheme>
   io.phase0 = std::move(*rows);
   io.phase1 = std::move(*cols);
   io.inverse = false;
-  io.phase0_items = tt::div_up(H, io.phase0.rows);
-  io.phase1_items = 2U * strips * io.phase1.chunk_count;
+  io.boundary_mode = operation_attributes.boundary_mode;
+  const uint32_t items0 = tt::div_up(H, io.phase0.rows);
+  const uint32_t items1 = 2U * strips * io.phase1.chunk_count;
+  io.phase0_items = images * items0;
+  io.phase1_items = images * items1;
   io.geometry[flat2d_config::kHeight] = H;
   io.geometry[flat2d_config::kWidth] = W;
   io.geometry[flat2d_config::kImageTilesPerRow] = tt::div_up(W, 32U);
@@ -1230,7 +1236,13 @@ template <typename Scheme>
                tensor_args.input.buffer()};
   io.outputs = {std::get<0>(outputs).buffer(), std::get<1>(outputs).buffer(),
                 std::get<2>(outputs).buffer(), std::get<3>(outputs).buffer()};
-  io.im_pages = 2U * strips * 2U;
+  const uint32_t im_pages_per_image = 2U * strips * 2U;
+  io.im_pages = images * im_pages_per_image;
+  io.geometry[flat2d_config::kItemsPerImage0] = items0;
+  io.geometry[flat2d_config::kItemsPerImage1] = items1;
+  io.geometry[flat2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
+  io.geometry[flat2d_config::kBandPages] = tt::div_up(cy, 32U) * tt::div_up(cx, 32U);
+  io.geometry[flat2d_config::kImPagesPerImage] = im_pages_per_image;
   // Column pages hold ceil(H / 2) strip rows. Their pitch is padded to an odd multiple of 8 KiB:
   // at H = 4096 / 8192 / 10240 the natural 128 / 256 / 320 KiB pitch keeps neighbouring pages of a
   // bank on the same DRAM bank bits, and concurrent strips conflict. Measured granules: 1 KiB
@@ -1247,16 +1259,21 @@ template <typename Scheme>
     const Ilwt2DParams &operation_attributes, const Ilwt2DInputs &tensor_args,
     ttnn::Tensor &output, const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   auto &mesh_device = *tensor_args.ll.device();
-  if (!flat_2d_enabled(mesh_device.arch()) ||
-      operation_attributes.boundary_mode != BoundaryMode::kSymmetric) {
+  // The inverse only undoes the lifting steps on the coefficients (no signal extension), so every
+  // boundary mode runs the same program; the mode only shapes the plan through the forward trace.
+  if (!flat_2d_enabled(mesh_device.arch())) {
     return std::nullopt;
   }
   const Logical2DShape band = logical_2d_shape(tensor_args.ll, "2D ILWT LL input");
-  if (band.batch_count != 1 || !dram_interleaved(tensor_args.ll) ||
+  if (!dram_interleaved(tensor_args.ll) ||
       !dram_interleaved(tensor_args.lh) || !dram_interleaved(tensor_args.hl) ||
       !dram_interleaved(tensor_args.hh) || !dram_interleaved(output)) {
     return std::nullopt;
   }
+  if (logical_2d_shape(output, "2D ILWT output").batch_count != band.batch_count) {
+    return std::nullopt;
+  }
+  const uint32_t images = checked_u32(band.batch_count, "2D flat batch");
   using InverseScheme = typename Scheme::inverse;
   const uint32_t H = operation_attributes.output_height;
   const uint32_t W = operation_attributes.output_width;
@@ -1306,8 +1323,10 @@ template <typename Scheme>
   io.phase0 = std::move(*cols);
   io.phase1 = std::move(*rows);
   io.inverse = true;
-  io.phase0_items = 2U * strips * io.phase0.chunk_count;
-  io.phase1_items = tt::div_up(H, io.phase1.rows);
+  const uint32_t items0 = 2U * strips * io.phase0.chunk_count;
+  const uint32_t items1 = tt::div_up(H, io.phase1.rows);
+  io.phase0_items = images * items0;
+  io.phase1_items = images * items1;
   io.geometry[flat2d_config::kHeight] = H;
   io.geometry[flat2d_config::kWidth] = W;
   io.geometry[flat2d_config::kImageTilesPerRow] = tt::div_up(W, 32U);
@@ -1335,8 +1354,14 @@ template <typename Scheme>
   const uint32_t im_col_block = std::min<uint32_t>(16U, strips);
   io.geometry[flat2d_config::kImColBlock] = im_col_block;
   io.geometry[flat2d_config::kImRowBlock] = im_row_block;
-  io.im_pages =
+  const uint32_t im_pages_per_image =
       2U * tt::div_up(strips, im_col_block) * flat2d_config::im_row_block_stride(H, im_row_block);
+  io.im_pages = images * im_pages_per_image;
+  io.geometry[flat2d_config::kItemsPerImage0] = items0;
+  io.geometry[flat2d_config::kItemsPerImage1] = items1;
+  io.geometry[flat2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
+  io.geometry[flat2d_config::kBandPages] = tt::div_up(band.height, 32U) * tt::div_up(cx, 32U);
+  io.geometry[flat2d_config::kImPagesPerImage] = im_pages_per_image;
   io.im_page_bytes = im_row_block * im_col_block * flat2d_config::kStripBytes;
   return build_flat2d_workload(mesh_device, io, tensor_coords);
 }

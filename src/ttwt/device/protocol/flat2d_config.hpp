@@ -33,7 +33,14 @@ constexpr uint32_t kItemStride0 = 12;      // pass-0 item stride: core k runs it
 constexpr uint32_t kItemStride1 = 13;      // pass-1 item stride
 constexpr uint32_t kImColBlock = 14;       // inverse intermediate: strips per column block
 constexpr uint32_t kImRowBlock = 15;       // inverse intermediate: rows per page
-constexpr uint32_t kGeometryWords = 16;
+// Batched images ([B, 1, H, W] and [B, 1, cy, cx] tile tensors): pass items of image b follow
+// those of image b - 1, and every tensor page index is offset by b times the per-image count.
+constexpr uint32_t kItemsPerImage0 = 16;   // pass-0 items of one image
+constexpr uint32_t kItemsPerImage1 = 17;   // pass-1 items of one image
+constexpr uint32_t kImagePages = 18;       // tiles of one image
+constexpr uint32_t kBandPages = 19;        // tiles of one image in each band tensor
+constexpr uint32_t kImPagesPerImage = 20;  // intermediate pages of one image
+constexpr uint32_t kGeometryWords = 21;
 constexpr uint32_t kChunkWords = 16;
 constexpr uint32_t kHorizontalWords = kGeometryWords;                  // one axis chunk
 constexpr uint32_t kVerticalWords = kHorizontalWords + kChunkWords;    // kVerticalChunks chunks

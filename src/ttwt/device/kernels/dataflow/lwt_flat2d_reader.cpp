@@ -39,6 +39,27 @@ ALWI uint32_t reflect(const int32_t index, const uint32_t length) {
   return ttwt::operations::wavelet::make_symmetric_index_i32(index, length);
 }
 
+namespace ext = ttwt::operations::wavelet;
+using ext::BoundaryMode;
+
+// Splits a pass item into its image (returned) and the item within that image.
+ALWI uint32_t take_image(uint32_t &item, const uint32_t items_per_image) {
+  const uint32_t image = item / items_per_image;
+  item -= image * items_per_image;
+  return image;
+}
+
+ALWI float as_float(const uint32_t bits) {
+  float value;
+  __builtin_memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+ALWI uint32_t as_bits(const float value) {
+  uint32_t bits;
+  __builtin_memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
 // Deinterleaves one 16-datum face row: even positions to `a`, odd positions to `b`. The L0 data
 // cache must be on: one load per 16 B line first (misses), then the rest of each line (hits), and
 // four consecutive stores per stream so the store queue merges them into whole 16 B writes.
@@ -60,9 +81,9 @@ ALWI void split16(const uint32_t src_addr, const uint32_t a_addr, const uint32_t
 // even/odd frames: padded index t = x + lpx goes to stream t & 1 at split index t >> 1. Tile
 // pieces are double-buffered in the two staging halves (one read transaction id per half), so the
 // DMA of the next group overlaps the deinterleave of the current one.
-template <typename InputAccessor>
+template <BoundaryMode Boundary, typename InputAccessor>
 ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const uint32_t staging,
-                       const uint32_t staging_bytes, const uint32_t chunk) {
+                       const uint32_t staging_bytes, const uint32_t chunk, const uint32_t page_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t W = geom(cfg::kWidth);
   const uint32_t Wt = geom(cfg::kImageTilesPerRow);
@@ -93,7 +114,7 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
     const uint32_t count = min_u32(group, Wt - tx0);
     noc_async_read_set_trid(1U + half);
     for (uint32_t t = 0; t < count; ++t) {
-      const uint32_t page = ty * Wt + tx0 + t;
+      const uint32_t page = page_base + ty * Wt + tx0 + t;
       const uint32_t dst = staging + half * half_bytes + t * tile_bytes;
       if (nr == 16U) {
         noc_async_read(input.get_noc_addr(page, 2U * h * cfg::kFaceBytes), dst, 2U * piece);
@@ -159,7 +180,7 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
     half ^= 1U;
   }
   noc_async_read_set_trid(0);
-  // Symmetric x extension from the interior samples already in the frames.
+  // x extension from the interior samples already in the frames (the whole row is stored).
   const uint32_t even_lo = (lpx + 1U) / 2U;
   const uint32_t even_hi = (lpx + W + 1U) / 2U;
   const uint32_t odd_lo = lpx / 2U;
@@ -168,9 +189,18 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
     auto *even = reinterpret_cast<uint32_t *>(even_base + r * row_bytes);
     auto *odd = reinterpret_cast<uint32_t *>(odd_base + r * row_bytes);
     const auto fill = [&](uint32_t *stream, const uint32_t i, const uint32_t parity) {
-      const uint32_t m = reflect(static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpx), W);
-      const uint32_t tt = m + lpx;
-      stream[i] = ((tt & 1U) != 0 ? odd : even)[tt >> 1];
+      const int32_t x = static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpx);
+      if constexpr (Boundary == BoundaryMode::kSymmetric) {
+        const uint32_t tt = reflect(x, W) + lpx;
+        stream[i] = ((tt & 1U) != 0 ? odd : even)[tt >> 1];
+      } else {
+        const auto read = [&](const uint32_t m) {
+          const uint32_t tt = m + lpx;
+          return as_float(((tt & 1U) != 0 ? odd : even)[tt >> 1]);
+        };
+        stream[i] = as_bits(ext::evaluate_extended_index_i32<Boundary>(
+            ext::make_extended_index_i32<Boundary>(x, W), W, read));
+      }
     };
     for (uint32_t i = eb; i < min_u32(eb + el, even_lo); ++i) {
       fill(even, i, 0);
@@ -187,10 +217,50 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
   }
 }
 
+// y extension row of a non-sample mode (zero, negated, smooth, antireflect): the source strip rows
+// it combines are read into `scratch` (free during pass 1) and combined lane by lane.
+template <BoundaryMode Boundary, typename ImAccessor>
+void extend_strip_row(const ImAccessor &im, const uint32_t column0, const uint32_t H,
+                      const ext::ExtendedIndexI32 &e, const uint32_t dst, const uint32_t scratch) {
+  volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(dst);
+  if (e.operation == ext::ExtensionOperation::kZero) {
+    for (uint32_t j = 0; j < cfg::kStrip; ++j) {
+      out[j] = 0;
+    }
+    return;
+  }
+  uint32_t rows[4];
+  uint32_t n = 0;
+  ext::visit_extended_source_indices_i32<Boundary>(e, H, [&](const uint32_t y) {
+    for (uint32_t k = 0; k < n; ++k) {
+      if (rows[k] == y) {
+        return;
+      }
+    }
+    rows[n] = y;
+    noc_async_read(im.get_noc_addr(column0 + (y & 1U), (y >> 1) * cfg::kStripBytes),
+                   scratch + n * cfg::kStripBytes, cfg::kStripBytes);
+    ++n;
+  });
+  noc_async_read_barrier();
+  const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(scratch);
+  for (uint32_t j = 0; j < cfg::kStrip; ++j) {
+    const auto read = [&](const uint32_t y) {
+      uint32_t k = 0;
+      while (k + 1U < n && rows[k] != y) {
+        ++k;
+      }
+      return as_float(src[k * cfg::kStrip + j]);
+    };
+    out[j] = as_bits(ext::evaluate_extended_index_i32<Boundary>(e, H, read));
+  }
+}
+
 // Forward pass 1: polyphase rows of one 16-column strip of an x plane. The intermediate stores
 // strip s of plane p as two column pages (row parity), each a run of 64 B strip rows.
-template <typename ImAccessor>
-ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit) {
+template <BoundaryMode Boundary, typename ImAccessor>
+ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit,
+                        const uint32_t scratch, const uint32_t im_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t lpy = geom(cfg::kLeftPadY);
   const uint32_t S = geom(cfg::kStrips);
@@ -199,7 +269,7 @@ ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint3
   const uint32_t rem = unit - p * S * nyc;
   const uint32_t s = rem / nyc;
   const uint32_t yc = rem - s * nyc;
-  const uint32_t column0 = (p * S + s) * 2U;
+  const uint32_t column0 = im_base + (p * S + s) * 2U;
 #pragma GCC unroll 1
   for (uint32_t parity = 0; parity < 2U; ++parity) {
     const uint32_t begin = vword(yc, parity == 0 ? cfg::kInitBegin0 : cfg::kInitBegin1);
@@ -220,8 +290,18 @@ ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint3
         i = hi - 1U;
         continue;
       }
-      const uint32_t y =
-          reflect(static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpy), H);
+      const int32_t yl = static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpy);
+      uint32_t y = 0;
+      if constexpr (Boundary == BoundaryMode::kSymmetric) {
+        y = reflect(yl, H);
+      } else {
+        const ext::ExtendedIndexI32 e = ext::make_extended_index_i32<Boundary>(yl, H);
+        if (e.operation != ext::ExtensionOperation::kSample) {
+          extend_strip_row<Boundary>(im, column0, H, e, dst0 + i * cfg::kStripBytes, scratch);
+          continue;
+        }
+        y = e.source_index;
+      }
       noc_async_read(im.get_noc_addr(column0 + (y & 1U), (y >> 1) * cfg::kStripBytes),
                      dst0 + i * cfg::kStripBytes, cfg::kStripBytes);
     }
@@ -232,14 +312,14 @@ ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint3
 // Inverse pass 0: strip s of the approximation/detail bands as 16-row face pieces.
 template <typename BandAccessor>
 ALWI void read_band_strip(const BandAccessor &band, const uint32_t dst0, const uint32_t s,
-                          const uint32_t begin, const uint32_t length) {
+                          const uint32_t begin, const uint32_t length, const uint32_t page_base) {
   const uint32_t ctx = geom(cfg::kBandTilesPerRow);
   const uint32_t end = begin + length;
   uint32_t i = begin;
   while (i < end) {
     const uint32_t q = i % 16U;
     const uint32_t n = min_u32(16U - q, end - i);
-    const uint32_t page = (i / 32U) * ctx + (s >> 1);
+    const uint32_t page = page_base + (i / 32U) * ctx + (s >> 1);
     const uint32_t offset = (2U * ((i % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
     noc_async_read(band.get_noc_addr(page, offset), dst0 + (i - begin) * cfg::kStripBytes,
                    n * cfg::kStripBytes);
@@ -249,7 +329,8 @@ ALWI void read_band_strip(const BandAccessor &band, const uint32_t dst0, const u
 
 // Inverse pass 1: rows of the approximation/detail x planes from the column-blocked intermediate.
 template <typename ImAccessor>
-ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk) {
+ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk,
+                       const uint32_t im_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t R = geom(cfg::kRowsPerChunk);
   const uint32_t pitch = geom(cfg::kRowPitch);
@@ -278,7 +359,7 @@ ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32
       const uint32_t bytes = (min_u32(s1, (cb + 1U) * cbw) - sa) * cfg::kStripBytes;
       const uint32_t col = (sa - cb * cbw) * cfg::kStripBytes;
       const uint32_t dst = dst0 + (sa - s0) * cfg::kStripBytes;
-      const uint32_t page0 = (plane * ncb + cb) * nrb;
+      const uint32_t page0 = im_base + (plane * ncb + cb) * nrb;
 #pragma GCC unroll 1
       for (uint32_t r = 0; r < nr; ++r) {
         const uint32_t y = y0 + r;
@@ -328,6 +409,8 @@ void kernel_main() {
   constexpr auto input_args = TensorAccessorArgs<8>();
   constexpr auto im_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
   constexpr uint32_t im_page_bytes = get_compile_time_arg_val(im_args.next_compile_time_args_offset());
+  constexpr auto boundary =
+      static_cast<BoundaryMode>(get_compile_time_arg_val(im_args.next_compile_time_args_offset() + 1));
 
   const uint32_t phase0_begin = get_arg_val<uint32_t>(cfg::kArgPhase0Begin);
   const uint32_t phase0_count = get_arg_val<uint32_t>(cfg::kArgPhase0Count);
@@ -358,7 +441,8 @@ void kernel_main() {
     }
     const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
     if (local < phase0_count) {
-      const uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
+      uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
+      const uint32_t image = take_image(item, geom(cfg::kItemsPerImage0));
       if constexpr (inverse) {
         const uint32_t S = geom(cfg::kStrips);
         const uint32_t nyc = geom(cfg::kVerticalChunks);
@@ -368,20 +452,24 @@ void kernel_main() {
         const uint32_t yc = rem - s * nyc;
         const uint32_t ab = vword(yc, cfg::kInitBegin0);
         const uint32_t db = vword(yc, cfg::kInitBegin1);
+        const uint32_t band_base = image * geom(cfg::kBandPages);
         read_band_strip(p == 0 ? in0 : in1, frames + 4U * vword(yc, cfg::kInitDatum0), s, ab,
-                        vword(yc, cfg::kInitLength0));
+                        vword(yc, cfg::kInitLength0), band_base);
         read_band_strip(p == 0 ? in2 : in3, frames + 4U * vword(yc, cfg::kInitDatum1), s, db,
-                        vword(yc, cfg::kInitLength1));
+                        vword(yc, cfg::kInitLength1), band_base);
         noc_async_read_barrier();
       } else {
-        forward_rows(in0, frames, staging, staging_bytes, item);
+        forward_rows<boundary>(in0, frames, staging, staging_bytes, item,
+                               image * geom(cfg::kImagePages));
       }
     } else {
-      const uint32_t item = phase1_begin + (local - phase0_count) * geom(cfg::kItemStride1);
+      uint32_t item = phase1_begin + (local - phase0_count) * geom(cfg::kItemStride1);
+      const uint32_t image = take_image(item, geom(cfg::kItemsPerImage1));
+      const uint32_t im_base = image * geom(cfg::kImPagesPerImage);
       if constexpr (inverse) {
-        inverse_rows(im, frames, item);
+        inverse_rows(im, frames, item, im_base);
       } else {
-        forward_strip(im, frames, item);
+        forward_strip<boundary>(im, frames, item, staging, im_base);
       }
     }
     ready.reserve_back(1);
