@@ -13,7 +13,11 @@ Every one of the 36 cells in the 3×3 matrix passes `--verify` on the candidate,
 | 2D forward | 37.1× | 12.8×–126.9× |
 | 2D inverse | 33.9× | 11.1×–145.8× |
 
-By scheme the geomean is 10.8× for bior3.9, 30.0× for coif5 and 85.8× for coif17. The candidate made no case slower. The baseline cannot run coif17 2D inverse at side 10240 (capacity failure, see below); a matched 8192 point replaces it.
+By scheme the geomean is 10.8× for bior3.9, 30.0× for coif5 and 85.8× for coif17. The candidate made no case slower.
+
+After this A/B:
+- An all-scheme sweep (101 schemes, 808 cases) shows every case faster: geomean 20.6×, range 3.2×–129.7×. See [All-scheme sweep](#all-scheme-sweep-101-schemes).
+- Commit eac23fd extended the flat 2D path to every boundary mode and to batched images. The symmetric single-image outputs and times above are unchanged: byte-identical at 3200 and 10240. The baseline cannot run coif17 2D inverse at side 10240 (capacity failure, see below); a matched 8192 point replaces it.
 
 Timing scope: both columns are host-observed wall time with fast dispatch and mesh trace replay, campaign `--timing-mode wall`.
 - **pipelined:** `pipelined_ns`, the batch-of-2 replay time per invocation with a single final synchronisation.
@@ -133,11 +137,12 @@ The excess and direct columns use the harness's rule: errors are normalised by m
 | f6c5e3b, ab4e747 | Unpack-to-DEST pipelined against the SFPU across DEST halves; halves released without ZEROACC re-validation | — |
 | 866b74d | SFPLOADMACRO schedules the aligned-tap MADs and stores (one load + MAD + store per macro, replayed) | 3200 coif17: fwd 3.06 → 1.30 ms, inv 2.85 → 1.12 ms |
 | 41c381d | Removed diagnostic hooks and superseded paths; flat paths always on for Blackhole | Cleanup; slice re-measured afterwards |
+| eac23fd | Flat 2D for every boundary mode (forward x/y extension via `signal_extension.hpp`; inverse gate dropped) and for batched images (per-image item ranges and page offsets) | Other 2D boundary modes at 1024: geomean 16.2× over the fallback. Batched 2D: 14–148×. Symmetric single-image unchanged |
 | 2da501c, 183a9f2 | Intermediate DRAM pitches kept off bank-conflicting powers of two. Forward column pages are padded to an odd multiple of 8 KiB; the inverse row-block stride is odd | 10240: fwd 1.15–1.20×, inv bior3.9 / coif5 1.28× / 1.30×. 3200 inv 1.02–1.05×. 8192 coif17 fwd 1.60×. 5792 neutral |
 
 **Scope.** Each operation first tries to build the flat program (`try_build_*flat*_workload`). If a precondition fails, it builds the original program, i.e. the original kernels with P1–P3 (the fallback). Nothing is rejected; uncovered cases run at roughly the baseline speed.
 - **1D flat path:** Blackhole, every boundary mode and batch size. It falls back only on other architectures and for signals so short that a split stream is shorter than a lifting step's tap count (`flat_plan_supported`).
-- **2D flat path:** Blackhole, symmetric boundary mode and batch 1. All input and output tensors must be FP32 TILE DRAM-interleaved with 4 KiB pages, and one image row must fit a core's L1 frame budget. Every other 2D case falls back: other boundary modes, batched 2D, other layouts and other architectures (Wormhole).
+- **2D flat path (since eac23fd):** Blackhole, every boundary mode and batch size. All input and output tensors must be FP32 TILE DRAM-interleaved with 4 KiB pages, and one image row must fit a core's L1 frame budget. Other layouts, other architectures (Wormhole) and tiny images fall back. Before eac23fd, 2D was symmetric and batch 1 only; that is what the A/B above measured.
 - The unoptimised revision stays buildable as `/home/user/ttwt-base`.
 
 **Diff.** The implementation diff is `implementation-d8a3d5b..183a9f2.diff`, 14 files, +4228/−10. The main new files are:
@@ -146,6 +151,74 @@ The excess and direct columns use the harness's rule: errors are normalised by m
 - `kernels/dataflow/lwt_flat*_{reader,writer}.cpp`
 - `kernels/sfpi/horizontal_stencil_sfpi.h`
 - `protocol/flat2d_config.hpp`
+
+## All-scheme sweep (101 schemes)
+
+All 101 canonical schemes, symmetric mode, sizes 1D 1,000,000 and 10,000,000 and 2D 1024² and 3200², both directions. The handoff settings were otherwise unchanged (3 warm-ups, 5 samples, batch 2, `--verify`), with base then candidate per size tier (`sweep_all.sh`, `configs/sweep-all-schemes.toml`). The candidate binary is 183a9f2; eac23fd does not change this path. That gives 808 cases per side.
+- All 808 are faster on the candidate. 800 pass on both sides.
+- The 8 `dmey` cases are classified `known_factorization_error` on both sides; dmey's lifting factorisation is approximate. Their timings are valid and are included in the tables below.
+
+Overall geomean speedup: 20.6× (min 3.2×, max 129.7×). By operation over both sizes: 1D forward 13.7×, 1D inverse 20.0×, 2D forward 25.0×, 2D inverse 26.1×.
+
+| Op | Size | Geomean speedup | Min (scheme) | Max (scheme) | Candidate pipelined ms: median, min–max |
+|---|---:|---:|---|---|---|
+| 1d forward | 1,000,000 | 10.1× | 3.2× (haar) | 30.9× (coif17) | 0.190, 0.142–0.236 |
+| 1d inverse | 1,000,000 | 17.9× | 8.3× (rbio1.5) | 34.4× (coif17) | 0.124, 0.106–0.222 |
+| 1d forward | 10,000,000 | 18.6× | 6.6× (haar) | 64.2× (coif17) | 0.855, 0.812–0.881 |
+| 1d inverse | 10,000,000 | 22.2× | 10.2× (bior2.8) | 58.1× (coif17) | 0.891, 0.859–1.035 |
+| 2d forward | 1,024 | 21.5× | 9.4× (haar) | 52.2× (coif17) | 0.162, 0.113–0.347 |
+| 2d inverse | 1,024 | 22.9× | 4.3× (haar) | 108.2× (coif17) | 0.132, 0.111–0.274 |
+| 2d forward | 3,200 | 28.9× | 8.7× (haar) | 100.1× (coif17) | 0.859, 0.702–1.301 |
+| 2d inverse | 3,200 | 29.7× | 5.3× (haar) | 129.7× (coif17) | 0.737, 0.676–1.104 |
+
+| Family | Schemes | Geomean (all ops and sizes) | 1D | 2D |
+|---|---:|---:|---:|---:|
+| bior | 14 | 9.9× | 8.4× | 11.5× |
+| coif | 17 | 34.5× | 26.4× | 45.2× |
+| db | 37 | 28.2× | 21.8× | 36.6× |
+| dmey | 1 | 43.2× | 35.4× | 52.6× |
+| haar | 1 | 6.6× | 6.7× | 6.6× |
+| rbio | 14 | 10.0× | 8.4× | 11.8× |
+| sym | 17 | 20.9× | 17.6× | 24.9× |
+
+**Why the speedup varies.**
+- **Scheme length.** The baseline spends about one stream pass per lifting step, so its time grows with the step count. The candidate's time is set by memory traffic and is nearly the same for every scheme; at 10M 1D forward it is 0.81–0.88 ms for all 101 schemes.
+- **Short schemes gain least.** Short schemes (haar, db2, bior1–3, rbio1–3, coif1, sym4) gain 3–15×; long ones (coif12–17, db30–38) gain 30–130×.
+- **Fixed cost per call.** About 0.1 ms per call (launch, device barrier, pipeline fill) caps small inputs: 1D forward at 1M is 10.1× against 18.6× at 10M.
+- **Per-case floors:**
+  - 1D forward reads its input from one DRAM bank;
+  - 2D inverse with short schemes is bound by the RISC-V interleave and the 64 B intermediate writes (haar 2D inverse 4.3–5.3×).
+
+The per-scheme table (8 columns × 101 schemes) and the CSV are `sweep-20261206-0849-ab.md` / `.csv`. Medians come from `tools/sweep_table.py`. They are cross-checked against the campaign's own `summary.csv` pipelined medians: 1616/1616 match. The final A/B table above is also 75/75.
+
+## Other 2D boundary modes and batched 2D (commit eac23fd)
+
+eac23fd extends the 2D flat path in two ways:
+- **Boundary modes.** The forward reader now builds the x and y extensions for every boundary mode with the library's `signal_extension.hpp` policies. Symmetric keeps its exact previous code. The inverse needs no extension (as in 1D), so its symmetric-only gate was dropped.
+- **Batched images.** Pass items of image b follow those of image b − 1, and every tensor page index is offset by b times the per-image page count. The compute kernel is unchanged.
+
+**Symmetric single-image regression check.** Outputs are byte-identical to 183a9f2 in all three checks below, and times stay within ±1.6 %:
+- 2D 3200 slice (6 cases);
+- 2D 10240 slice (6 cases);
+- symmetric 2D edge config (50 cases).
+
+**Seven other boundary modes, 2D edge config** (sides 64, 333, 1024; haar, db2, bior3.9, coif5, coif17; both directions; candidate vs baseline). These previously used the fallback.
+- **Correctness:** zero, constant, periodic, antisymmetric, antireflect and reflect pass 30/30 on both sides. smooth passes 27/30 on both; the coif17 forward failures are pre-existing, see below.
+- **Speedup at 1024:** geomean 16.2× (4.4×–108×).
+  - zero / constant / periodic / antisymmetric / reflect: coif17 forward about 48–58×, inverse about 106–108×.
+  - smooth and antireflect forward gain less (coif5 13–14×, coif17 21×). Their extensions are affine and are computed with software floating point on the data-movement RISC-V (no FPU), one source-row fetch at a time.
+- **Program size:** coif17 at 10240 fits the kernel config buffer in antireflect and smooth (the largest readers). antireflect passes.
+
+**Batched 2D** (`[B, 1, H, W]`, symmetric). Host-observed time per call from `probe/batch_probe.cpp time2d` (no trace, program cache warm, 10 calls):
+
+| Case | Baseline fwd / inv ms | Candidate fwd / inv ms | Speedup fwd / inv |
+|---|---:|---:|---:|
+| bior3.9, B = 4, 1024² | 7.054 / 4.579 | 0.387 / 0.323 | 18.2× / 14.2× |
+| coif5, B = 4, 1024² | 17.124 / 17.742 | 0.446 / 0.337 | 38.4× / 52.6× |
+| coif17, B = 4, 1024² | 71.120 / 118.294 | 0.962 / 0.802 | 73.9× / 147.5× |
+| bior3.9, B = 8, 512² | 4.502 / 2.734 | 0.265 / 0.188 | 17.0× / 14.5× |
+| coif17, B = 8, 512² | 85.897 / 79.869 | 1.006 / 0.796 | 85.4× / 100.3× |
+| coif17, B = 1, 1024² (reference) | 18.029 / 29.615 | 0.345 / 0.271 | 52.3× / 109.3× |
 
 ## Correctness and edge checks (final or post-cleanup builds)
 
@@ -159,11 +232,15 @@ The excess and direct columns use the harness's rule: errors are normalised by m
 | Stick-native 1D inverse input | 20/20 pass |
 | Odd and rectangular 2D on the flat path (97×333, 333×97, 1000×64, 64×1000, 1024×4096, 4096×96, 2049×777; bior3.9, coif5, coif17; forward and round-trip inverse; harness metric vs PyWavelets) | 42/42 pass, after both pitch commits (power-of-two shapes re-checked on 183a9f2) |
 | Batched 1D (db2, bior3.9, coif5, coif17; batch 2–150, lengths 33 to 1,000,001) vs independent single runs | 20/20 bit-identical |
-| Batched 2D vs single-image runs | Within ≤ 4.1e-5 (different paths: batched 2D uses the fallback). bior3.9 and coif5 batched outputs pass against PyWavelets |
+| Batched 2D vs single-image runs | eac23fd (flat): 12/12 byte-identical (db2, bior3.9, coif5, coif17; B = 2 at 64 and 333, B = 3 at 1024). Before, batched 2D used the fallback and differed by ≤ 4.1e-5 |
+| Batched 2D vs PyWavelets, eac23fd | 10/10 pass: coif17 B = 3 1024², bior3.9 B = 3 1024², coif5 B = 2 333×97, coif17 B = 4 97×333, bior3.9 B = 2 2049×777 |
+| 2D, seven other boundary modes (`configs/edge-2d-<mode>.toml`), eac23fd vs baseline | 207/210 pass on both sides. smooth coif17 forward fails on both, see below |
+| Symmetric 2D after eac23fd (3200, 10240, edge config) | 62/62 byte-identical to 183a9f2 |
 
 Pre-existing issues, not regressions (the baseline output is bit-identical in both):
-- Batched coif17 2D at batch 3, side 1024: forward exceeds the 2D tolerance against PyWavelets (2.98e-5 vs 2.1e-5).
+- Batched coif17 2D at batch 3, side 1024: forward exceeded the 2D tolerance on the fallback (2.98e-5 vs 2.1e-5). Since eac23fd it runs on the flat path and passes (1.65e-5).
 - coif17 1D forward in `smooth` mode at lengths 1000, 4097 and 100,003: about 7.2e-5 to 8.8e-5 against fp64, vs a tolerance of 1.1e-5. Length 1,000,001 passes.
+- coif17 2D forward in `smooth` mode (64, 333, 1024; also 10240): fails on both sides. The baseline is at 2.8e-3 to 3.4e-3; the flat path (eac23fd) is at 1.2e-4 to 1.7e-4. Same numerical class as the 1D case: smooth extrapolation over a 102-tap filter.
 
 ## Rejected, inconclusive and blocked proposals
 
@@ -200,7 +277,10 @@ Pre-existing issues, not regressions (the baseline output is bit-identical in bo
 - The Python pytest targets in the handoff were not run: this build has no Python bindings. The campaign edge configs and the native probe above cover the same paths (odd lengths, odd and rectangular 2D, all eight 1D boundary modes, the antireflect 2D fallback, stick-native, batched).
 - Wormhole is not covered: no hardware. The flat paths are gated to `tt::ARCH::BLACKHOLE`. The shared fallback kernels touched by P1–P3 were exercised only on Blackhole.
 - Band tensors whose tiles-per-row is a power of two (for example side 8160 with bior3.9, 128 tiles per row) still read and write at power-of-two bank pitches. 8160 runs slower than 8224 (6.07 vs 5.80 ms forward). That layout belongs to the caller, so a fix would have to reorder accesses. Not in the matrix; not addressed.
-- 1D forward in `antireflect` mode runs on the flat path but about 2× slower than the other modes at 1,000,001 (coif17: 480 µs vs about 250 µs). Not investigated.
+- Forward transforms in the affine boundary modes (antireflect, smooth) are slower than in the other modes on the flat path:
+  - 1D antireflect, coif17 at 1,000,001: 480 µs vs about 250 µs;
+  - 2D at 1024: antireflect coif17 2.50 ms vs about 0.35 ms; smooth coif5 0.51 vs about 0.18 ms.
+  - Their extensions are computed with software floating point on the data-movement cores. The 2D y extension also fetches its source rows one halo row at a time, with a barrier per row. Batching those fetches and hoisting the per-line constants is the next step; not done.
 - Residual bottlenecks:
   - 2D coif17 compute is bound by unpacker bandwidth.
   - 2D bior3.9 and coif5 are bound by the RISC-V deinterleave and interleave copies plus 64 B intermediate traffic: about 2× the DRAM-traffic floor at 3200.
@@ -222,6 +302,8 @@ Pre-existing issues, not regressions (the baseline output is bit-identical in bo
   - `runs/edge2d-g8k`, `runs/edge2d-pad`, `runs/edge-ar2-000821`, `runs/edge-stick-000852`
   - `runs-diag/clean-edge-sym-000607`
   - Rectangle checks: scratch dumps plus `tools/run_with_tt_env.py` and `probe/batch_probe.cpp` (`dump2d` mode).
+- All-scheme sweep: `runs/sweep-20261206-0849-{base,cand}-<dim>-<size>`, table `runs/sweep-20261206-0849-ab.{md,csv}` (`tools/sweep_table.py`, `sweep_all.sh`).
+- eac23fd checks: `runs/edge2d-<mode>-{cand,base}`, `runs/modes2d-*`, `runs/big2d-*`, `logs/batch-probe-flat2d.log`, `logs/results-batched2d-flat.txt`, `logs/batched2d-timing.txt`. Six other 1D modes: `runs/edge1d-<mode>-{084604,base}`.
 - Diagnostic sweeps (not A/B evidence): `runs-diag/` (`sweep-pow2`, `rot37-bior`, `pad-bior`, `granule*`, `invrb-*`, `cand-2d-8192-all`).
 
 `/home/user` is pod-ephemeral; the report and the code also live on branch `perf/blackhole`.
