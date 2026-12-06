@@ -2,13 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Flat-frame 2D reader (Blackhole). Fills the two flat frames of each chunk, then hands them to
-// compute. Chunks of the two passes form one sequence; between them every reader waits on a
-// device-wide barrier (all writers have finished the first pass and their DRAM writes are acked).
-//   forward pass 0 (rows):   tiled image -> polyphase-split rows with symmetric x extension;
-//   forward pass 1 (strips): 16-column intermediate strips -> polyphase rows, symmetric y extension;
-//   inverse pass 0 (strips): band tile faces -> approximation/detail strip rows;
-//   inverse pass 1 (rows):   intermediate rows -> approximation/detail rows.
+// 2D lifting reader: fills the two frames of each chunk, then signals compute. Both passes run as
+// one chunk sequence split by a device-wide barrier (all pass-0 DRAM writes acked).
+//   forward: tiled image -> split rows (pass 0); 16-column strips -> split strip rows (pass 1).
+//   inverse: band tile faces -> strip rows (pass 0); intermediate rows -> x-plane rows (pass 1).
 
 #include <cstdint>
 
@@ -60,9 +57,8 @@ ALWI uint32_t as_bits(const float value) {
   return bits;
 }
 
-// Deinterleaves one 16-datum face row: even positions to `a`, odd positions to `b`. The L0 data
-// cache must be on: one load per 16 B line first (misses), then the rest of each line (hits), and
-// four consecutive stores per stream so the store queue merges them into whole 16 B writes.
+// Deinterleaves one 16-datum face row (even -> a, odd -> b). Needs the L0 data cache on: loads
+// touch each 16 B line once before the hits, and stores come in runs of four (merged 16 B writes).
 ALWI void split16(const uint32_t src_addr, const uint32_t a_addr, const uint32_t b_addr) {
   const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(src_addr);
   volatile uint32_t *a = reinterpret_cast<volatile uint32_t *>(a_addr);
@@ -71,19 +67,30 @@ ALWI void split16(const uint32_t src_addr, const uint32_t a_addr, const uint32_t
   const uint32_t v1 = src[1], v5 = src[5], v9 = src[9], v13 = src[13];
   const uint32_t v2 = src[2], v6 = src[6], v10 = src[10], v14 = src[14];
   const uint32_t v3 = src[3], v7 = src[7], v11 = src[11], v15 = src[15];
-  a[0] = v0; a[1] = v2; a[2] = v4; a[3] = v6;
-  b[0] = v1; b[1] = v3; b[2] = v5; b[3] = v7;
-  a[4] = v8; a[5] = v10; a[6] = v12; a[7] = v14;
-  b[4] = v9; b[5] = v11; b[6] = v13; b[7] = v15;
+  a[0] = v0;
+  a[1] = v2;
+  a[2] = v4;
+  a[3] = v6;
+  b[0] = v1;
+  b[1] = v3;
+  b[2] = v5;
+  b[3] = v7;
+  a[4] = v8;
+  a[5] = v10;
+  a[6] = v12;
+  a[7] = v14;
+  b[4] = v9;
+  b[5] = v11;
+  b[6] = v13;
+  b[7] = v15;
 }
 
-// Forward pass 0: rows [y0, y0 + nr) of the tiled image (one face-row band) into the stacked
-// even/odd frames: padded index t = x + lpx goes to stream t & 1 at split index t >> 1. Tile
-// pieces are double-buffered in the two staging halves (one read transaction id per half), so the
-// DMA of the next group overlaps the deinterleave of the current one.
+// Forward pass 0: rows [y0, y0 + nr) of one face-row band; padded index t = x + lpx goes to stream
+// t & 1 at split index t >> 1. The staging halves are double buffered, one read trid per half.
 template <BoundaryMode Boundary, typename InputAccessor>
 ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const uint32_t staging,
-                       const uint32_t staging_bytes, const uint32_t chunk, const uint32_t page_base) {
+                       const uint32_t staging_bytes, const uint32_t chunk,
+                       const uint32_t page_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t W = geom(cfg::kWidth);
   const uint32_t Wt = geom(cfg::kImageTilesPerRow);
@@ -136,8 +143,7 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
       issue(tx0 + group, half ^ 1U);
     }
     noc_async_read_barrier_with_trid(1U + half);
-    // The L0 data cache is not coherent with NoC writes: it is invalidated after the barrier and
-    // switched off again before anything polls L1.
+    // L0 data cache is not NoC-coherent: invalidate after the barrier, disable before polling L1.
     set_l1_data_cache<true>();
     invalidate_l1_cache();
     for (uint32_t t = 0; t < count; ++t) {
@@ -152,10 +158,10 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
         const uint32_t t0 = x0 + lpx;
         // first = x[x0 + 2k] -> stream t0 & 1 at (t0 >> 1) + k; second = x[x0 + 2k + 1].
         const bool even_first = (t0 & 1U) == 0;
-        const uint32_t first_base = even_first ? even_base + 4U * (t0 >> 1)
-                                               : odd_base + 4U * (t0 >> 1);
-        const uint32_t second_base = even_first ? odd_base + 4U * (t0 >> 1)
-                                                : even_base + 4U * ((t0 + 1U) >> 1);
+        const uint32_t first_base =
+            even_first ? even_base + 4U * (t0 >> 1) : odd_base + 4U * (t0 >> 1);
+        const uint32_t second_base =
+            even_first ? odd_base + 4U * (t0 >> 1) : even_base + 4U * ((t0 + 1U) >> 1);
         const uint32_t src_base = staging + half * half_bytes + t * tile_bytes + f * piece;
         if (valid == 16U) {
 #pragma GCC unroll 1
@@ -180,7 +186,7 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
     half ^= 1U;
   }
   noc_async_read_set_trid(0);
-  // x extension from the interior samples already in the frames (the whole row is stored).
+  // x extension reads the interior samples already in the frames (the whole row is stored).
   const uint32_t even_lo = (lpx + 1U) / 2U;
   const uint32_t even_hi = (lpx + W + 1U) / 2U;
   const uint32_t odd_lo = lpx / 2U;
@@ -217,8 +223,8 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
   }
 }
 
-// y extension row of a non-sample mode (zero, negated, smooth, antireflect): the source strip rows
-// it combines are read into `scratch` (free during pass 1) and combined lane by lane.
+// y extension row for a non-sample operation; its source strip rows are read into `scratch`
+// (unused during pass 1).
 template <BoundaryMode Boundary, typename ImAccessor>
 void extend_strip_row(const ImAccessor &im, const uint32_t column0, const uint32_t H,
                       const ext::ExtendedIndexI32 &e, const uint32_t dst, const uint32_t scratch) {
@@ -256,8 +262,8 @@ void extend_strip_row(const ImAccessor &im, const uint32_t column0, const uint32
   }
 }
 
-// Forward pass 1: polyphase rows of one 16-column strip of an x plane. The intermediate stores
-// strip s of plane p as two column pages (row parity), each a run of 64 B strip rows.
+// Forward pass 1: split rows of one 16-column strip of an x plane. Strip s of plane p is stored as
+// two column pages (row parity), each a run of 64 B strip rows.
 template <BoundaryMode Boundary, typename ImAccessor>
 ALWI void forward_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit,
                         const uint32_t scratch, const uint32_t im_base) {
@@ -320,7 +326,8 @@ ALWI void read_band_strip(const BandAccessor &band, const uint32_t dst0, const u
     const uint32_t q = i % 16U;
     const uint32_t n = min_u32(16U - q, end - i);
     const uint32_t page = page_base + (i / 32U) * ctx + (s >> 1);
-    const uint32_t offset = (2U * ((i % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
+    const uint32_t offset =
+        (2U * ((i % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
     noc_async_read(band.get_noc_addr(page, offset), dst0 + (i - begin) * cfg::kStripBytes,
                    n * cfg::kStripBytes);
     i += n;
@@ -345,11 +352,11 @@ ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32
     const uint32_t begin = hword(plane == 0 ? cfg::kInitBegin0 : cfg::kInitBegin1);
     const uint32_t length = hword(plane == 0 ? cfg::kInitLength0 : cfg::kInitLength1);
     const uint32_t datum = hword(plane == 0 ? cfg::kInitDatum0 : cfg::kInitDatum1);
-    // Whole 64 B runs: the planner keeps datum and begin congruent mod 16, and the few extra
-    // leading/trailing coefficients land in guard or stale positions outside every cone.
+    // Whole 64 B runs: the planner keeps datum and begin congruent mod 16, and the extra edge
+    // coefficients land in guard or stale positions outside every cone.
     const uint32_t begin16 = begin & ~15U;
     const uint32_t dst0 = frames + 4U * (datum - (begin - begin16));
-    // Column-blocked pages (see the host): one run per column block and row.
+    // Column-blocked pages: one run per column block and row.
     const uint32_t s0 = begin16 / cfg::kStrip;
     const uint32_t s1 = (begin + length + 15U) / cfg::kStrip;
     const uint32_t row_bytes = cbw * cfg::kStripBytes;
@@ -371,9 +378,9 @@ ALWI void inverse_rows(const ImAccessor &im, const uint32_t frames, const uint32
   noc_async_read_barrier();
 }
 
-// Device-wide barrier between the passes. Every writer increments the coordinator's arrival
-// semaphore once its first-pass writes are acked; the coordinator's reader then raises every
-// core's go semaphore. Both semaphores are left at zero for the next launch.
+// Device-wide barrier between passes: each writer bumps the coordinator's arrive semaphore once
+// its pass-0 writes are acked, then the coordinator raises every core's go semaphore. Both
+// semaphores are left at zero for the next launch.
 ALWI void phase_barrier(const uint32_t sem_arrive_id, const uint32_t sem_go_id,
                         const uint32_t scratch) {
   auto *go = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(sem_go_id));
@@ -382,7 +389,7 @@ ALWI void phase_barrier(const uint32_t sem_arrive_id, const uint32_t sem_go_id,
     auto *arrive = reinterpret_cast<volatile tt_l1_ptr uint32_t *>(get_semaphore(sem_arrive_id));
     noc_semaphore_wait(arrive, cores);
     noc_semaphore_set(arrive, 0);
-    // Atomic increments: one per core, each core consumes and clears its own.
+    // One atomic increment per core; each core consumes and clears its own.
     for (uint32_t k = 0; k < cores; ++k) {
       const uint32_t packed = get_arg_val<uint32_t>(cfg::kArgCoreList + k);
       noc_semaphore_inc(get_noc_addr(packed & 0xFFFFU, packed >> 16,
@@ -408,9 +415,10 @@ void kernel_main() {
   constexpr uint32_t sem_go_id = get_compile_time_arg_val(7);
   constexpr auto input_args = TensorAccessorArgs<8>();
   constexpr auto im_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-  constexpr uint32_t im_page_bytes = get_compile_time_arg_val(im_args.next_compile_time_args_offset());
-  constexpr auto boundary =
-      static_cast<BoundaryMode>(get_compile_time_arg_val(im_args.next_compile_time_args_offset() + 1));
+  constexpr uint32_t im_page_bytes =
+      get_compile_time_arg_val(im_args.next_compile_time_args_offset());
+  constexpr auto boundary = static_cast<BoundaryMode>(
+      get_compile_time_arg_val(im_args.next_compile_time_args_offset() + 1));
 
   const uint32_t phase0_begin = get_arg_val<uint32_t>(cfg::kArgPhase0Begin);
   const uint32_t phase0_count = get_arg_val<uint32_t>(cfg::kArgPhase0Count);
@@ -419,11 +427,16 @@ void kernel_main() {
   const uint32_t sets = get_arg_val<uint32_t>(cfg::kArgSets);
   const uint32_t set_bytes = get_arg_val<uint32_t>(cfg::kArgSetBytes);
 
-  const auto in0 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
-  const auto in1 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
-  const auto in2 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
-  const auto in3 = TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
-  const auto im = TensorAccessor(im_args, get_arg_val<uint32_t>(cfg::kArgIntermediate), im_page_bytes);
+  const auto in0 =
+      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
+  const auto in1 =
+      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
+  const auto in2 =
+      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
+  const auto in3 =
+      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
+  const auto im =
+      TensorAccessor(im_args, get_arg_val<uint32_t>(cfg::kArgIntermediate), im_page_bytes);
 
   CircularBuffer ready(cb_ready);
   CircularBuffer free_buffer(cb_free);
@@ -475,7 +488,7 @@ void kernel_main() {
     ready.reserve_back(1);
     ready.push_back(1);
   }
-  // Every core takes part in the barrier (it also re-arms its go semaphore for the next launch).
+  // Every core must join the barrier, which also clears its go semaphore for the next launch.
   if (phase1_count == 0) {
     phase_barrier(sem_arrive_id, sem_go_id, staging);
   }

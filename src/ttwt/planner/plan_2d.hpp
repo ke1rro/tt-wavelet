@@ -2,19 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Flat-frame 2D execution plan (Blackhole).
-//
-// The separable 2D transform runs as two flat lifting passes inside one program, separated by a
-// device-wide barrier and a DRAM intermediate:
-//   forward: horizontal pass over row chunks (stacked rows, sample = 1 datum), then a vertical pass
-//            over 16-column strips (sample = one 16-datum strip row);
-//   inverse: vertical pass over 16-column coefficient strips, then horizontal pass over rows.
-// Each pass reuses the 1D flat frame model (planner/frame_plan.hpp): in-place routes with constant
-// source windows, so a whole frame is processed block by block. A pass with sample width SW keeps
-// every 1D sample position p at datum p * SW; the vertical pass therefore reads tap j of a route at
-// a whole-strip-row offset and needs no lane movement. The horizontal pass stacks R rows per frame
-// at a fixed pitch: rows only exchange data outside their own dependency cones (stale values that
-// no valid output reads), exactly like the guard regions of a single 1D frame.
+// 2D execution plan: two separable lifting passes in one program, split by a device-wide barrier
+// and a DRAM intermediate (forward: rows, then 16-column strips; inverse: strips, then rows). Each
+// pass uses the 1D frame model (planner/frame_plan.hpp) with sample p at datum p * SW, so vertical
+// taps are whole-strip-row offsets and need no lane movement. The horizontal pass stacks R rows per
+// frame at a fixed pitch; rows exchange only stale data outside their cones, which no output reads.
 
 #pragma once
 
@@ -31,24 +23,24 @@
 namespace ttwt::operations::wavelet {
 
 namespace plan_2d_protocol {
-constexpr uint32_t kStripWidth = 16;  // datums per vertical-pass sample (one FP32 face row)
+constexpr uint32_t kStripWidth = 16; // datums per vertical-pass sample (one FP32 face row)
 constexpr uint32_t kStripBytes = kStripWidth * sizeof(float);
 constexpr uint32_t kChunkWords = 16;
 } // namespace plan_2d_protocol
 
 struct AxisFramePlan {
   uint32_t sample_width{1};
-  uint32_t rows{1};          // signals stacked per chunk (horizontal pass)
-  uint32_t pitch_datums{0};  // datum distance between stacked signals
+  uint32_t rows{1};         // signals stacked per chunk (horizontal pass)
+  uint32_t pitch_datums{0}; // datum distance between stacked signals
   uint32_t lo_datums{0};
   uint32_t frame_datums{0};
   uint32_t total_datums{0};
   uint32_t block_count{0};
-  uint32_t chunk_len{0};     // output samples per axis chunk
+  uint32_t chunk_len{0}; // output samples per axis chunk
   uint32_t chunk_count{0};
   std::vector<RouteArgs> routes;
-  // plan_2d_protocol::kChunkWords per axis chunk, frame_protocol word indices. Begins and lengths
-  // are in samples; *Datum words are datums relative to the frame set.
+  // kChunkWords per axis chunk at frame_protocol indices. Begins and lengths are in samples;
+  // *Datum words are datums relative to the frame set.
   std::vector<uint32_t> chunk_words;
 };
 
@@ -105,7 +97,6 @@ struct AxisLayout {
   return layout;
 }
 
-// Frame datums for `rows` stacked signals of `extent` samples (sw = 1), or one signal (rows = 1).
 // Stacked signals get 16 spare samples so whole-stick tails never reach the next signal.
 [[nodiscard]] inline int64_t frame_datums_for(const int64_t extent, const uint32_t sw,
                                               const uint32_t rows, int64_t &pitch_datums) {
@@ -124,10 +115,9 @@ struct AxisLayout {
 // Forward axis plan: chunk_len output samples per axis chunk (multiple of 32), sample width sw and
 // `rows` stacked signals per frame (rows > 1 only with sw == 1).
 [[nodiscard]] inline AxisFramePlan make_forward_axis_plan(const LiftingForwardPlan &plan,
-                                                              const int delay_even,
-                                                              const int delay_odd,
-                                                              size_t chunk_len, const uint32_t sw,
-                                                              const uint32_t rows) {
+                                                          const int delay_even, const int delay_odd,
+                                                          size_t chunk_len, const uint32_t sw,
+                                                          const uint32_t rows) {
   using namespace frame_detail;
   using namespace plan_2d_detail;
   TT_FATAL(rows == 1 || sw == 1, "Only horizontal 2D passes stack rows");
@@ -168,8 +158,8 @@ struct AxisLayout {
     const IndexInterval odd = required.front().odd;
     c_min[0] = std::min(c_min[0], static_cast<int64_t>(even.begin) + delay_even -
                                       static_cast<int64_t>(begin));
-    c_min[1] = std::min(c_min[1], static_cast<int64_t>(odd.begin) + delay_odd -
-                                      static_cast<int64_t>(begin));
+    c_min[1] = std::min(c_min[1],
+                        static_cast<int64_t>(odd.begin) + delay_odd - static_cast<int64_t>(begin));
     inits.push_back(ChunkInit{.begin = begin, .end = end, .even = even, .odd = odd});
   }
   const int64_t c[2] = {round_down_to_residue(c_min[0], canonical_start, 32),
@@ -233,10 +223,9 @@ struct AxisLayout {
 
 // Inverse axis plan over original-signal chunks of chunk_len samples (multiple of 64).
 [[nodiscard]] inline AxisFramePlan make_inverse_axis_plan(const LiftingInversePlan &inverse_plan,
-                                                              const int delay_even,
-                                                              const int delay_odd,
-                                                              size_t chunk_len, const uint32_t sw,
-                                                              const uint32_t rows) {
+                                                          const int delay_even, const int delay_odd,
+                                                          size_t chunk_len, const uint32_t sw,
+                                                          const uint32_t rows) {
   using namespace frame_detail;
   using namespace plan_2d_detail;
   TT_FATAL(rows == 1 || sw == 1, "Only horizontal 2D passes stack rows");
@@ -272,8 +261,8 @@ struct AxisLayout {
         inverse_detail::build_chunk(inverse_plan, IndexInterval{.begin = begin, .end = end}));
     const auto &chunk = chunk_plans.back();
     const int64_t b = static_cast<int64_t>(begin / 2);
-    note(approx_phys,
-         static_cast<int64_t>(chunk.canonical_approximation.begin) + canonical_start, b);
+    note(approx_phys, static_cast<int64_t>(chunk.canonical_approximation.begin) + canonical_start,
+         b);
     note(detail_phys, static_cast<int64_t>(chunk.canonical_detail.begin) + canonical_start, b);
     note(0, static_cast<int64_t>(chunk.reconstructed_even.begin) + delay_even, b);
     note(1, static_cast<int64_t>(chunk.reconstructed_odd.begin) + delay_odd, b);
@@ -289,10 +278,10 @@ struct AxisLayout {
                                   canonical_start - (b + c[approx_phys]));
     extent = std::max(extent, static_cast<int64_t>(chunk.canonical_detail.end) + canonical_start -
                                   (b + c[detail_phys]));
-    extent = std::max(extent, static_cast<int64_t>(chunk.reconstructed_even.end) + delay_even -
-                                  (b + c[0]));
-    extent = std::max(extent, static_cast<int64_t>(chunk.reconstructed_odd.end) + delay_odd -
-                                  (b + c[1]));
+    extent = std::max(extent,
+                      static_cast<int64_t>(chunk.reconstructed_even.end) + delay_even - (b + c[0]));
+    extent = std::max(extent,
+                      static_cast<int64_t>(chunk.reconstructed_odd.end) + delay_odd - (b + c[1]));
   }
   AxisFramePlan result;
   int64_t pitch = 0;
@@ -316,8 +305,8 @@ struct AxisLayout {
     uint32_t *words = result.chunk_words.data() + index * plan_2d_protocol::kChunkWords;
     const int64_t approx_pos = static_cast<int64_t>(chunk.canonical_approximation.begin) +
                                canonical_start - (b + c[approx_phys]);
-    const int64_t detail_pos = static_cast<int64_t>(chunk.canonical_detail.begin) +
-                               canonical_start - (b + c[detail_phys]);
+    const int64_t detail_pos =
+        static_cast<int64_t>(chunk.canonical_detail.begin) + canonical_start - (b + c[detail_phys]);
     TT_FATAL(approx_pos >= 0 && detail_pos >= 0, "2D ILWT coefficients precede the frame");
     words[frame_protocol::kInitBegin0] =
         u32(static_cast<int64_t>(chunk.canonical_approximation.begin), "approx begin");

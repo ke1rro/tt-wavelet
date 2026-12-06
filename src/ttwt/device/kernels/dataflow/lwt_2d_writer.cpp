@@ -2,13 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Flat-frame 2D writer (Blackhole). Writes each finished chunk out of the frames, then releases
-// them to the reader. After the first pass it waits for its DRAM writes to be acked and signals
-// the coordinator of the device-wide barrier.
-//   forward pass 0 (rows):   approximation/detail x rows -> 16-column strip intermediate (64 B);
-//   forward pass 1 (strips): final y streams -> band tile faces (1 KB per 16 strip rows);
-//   inverse pass 0 (strips): reconstructed y streams -> row intermediate (64 B per strip row);
-//   inverse pass 1 (rows):   reconstructed x streams interleaved into image tile faces.
+// 2D lifting writer: writes each finished chunk from the frames, then frees them for the reader.
+// After pass 0 it waits for its DRAM write acks and signals the device-wide barrier coordinator.
+//   forward: x rows -> 16-column strip intermediate (pass 0); y streams -> band tiles (pass 1).
+//   inverse: y streams -> row intermediate (pass 0); x streams -> image tile faces (pass 1).
 
 #include <cstdint>
 
@@ -40,11 +37,9 @@ ALWI uint32_t take_image(uint32_t &item, const uint32_t items_per_image) {
   return image;
 }
 
-// Forward pass 0: row y of the x approximation (plane 0) and detail (plane 1) goes to strip s of
-// its plane at column page (p * S + s) * 2 + (y & 1), strip row y >> 1. The chunk's rows of one
-// parity are consecutive strip rows, so each (plane, parity, strip) is written as a run of
-// consecutive 64 B pieces (DRAM row locality). Columns advance by 2 per strip, so strips s, s + P,
-// s + 2P, ... (P = banks / gcd(banks, 2)) share a bank and one stateful NoC setup.
+// Forward pass 0: row y of x plane p, strip s -> column page (p * S + s) * 2 + (y & 1), strip row
+// y >> 1. Each (plane, parity, strip) is one run of 64 B pieces for DRAM row locality; strips
+// s, s + P, ... (P = banks / gcd(banks, 2)) share a bank and one stateful NoC setup.
 template <typename ImAccessor>
 ALWI void forward_rows(const ImAccessor &im, const uint32_t frames, const uint32_t chunk,
                        const uint32_t im_base) {
@@ -108,17 +103,16 @@ ALWI void write_band_strip(const BandAccessor &band, const uint32_t src0, const 
     const uint32_t q = k % 16U;
     const uint32_t n = min_u32(16U - q, end - k);
     const uint32_t page = page_base + (k / 32U) * ctx + (s >> 1);
-    const uint32_t offset = (2U * ((k % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
+    const uint32_t offset =
+        (2U * ((k % 32U) / 16U) + (s & 1U)) * cfg::kFaceBytes + q * cfg::kStripBytes;
     noc_async_write(src0 + (k - begin) * cfg::kStripBytes, band.get_noc_addr(page, offset),
                     n * cfg::kStripBytes);
     k += n;
   }
 }
 
-// Inverse pass 0: reconstructed rows n of strip s -> intermediate page p * H + n, column 16 s.
-// (A strip-major intermediate would make these writes contiguous, but then inverse pass 1 needs
-// 64 B DRAM reads, which cost far more than 64 B writes.) Rows n, n + B, n + 2B, ... (B banks)
-// share a bank and one stateful NoC setup.
+// Inverse pass 0: row n of strip s -> intermediate page p * H + n, column 16 s. Row-major so that
+// pass 1 avoids 64 B DRAM reads; rows n, n + B, ... (B banks) share one stateful NoC setup.
 template <typename ImAccessor>
 ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint32_t unit,
                         const uint32_t im_base) {
@@ -133,20 +127,21 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
   const uint32_t out_begin = vword(yc, cfg::kOutBegin);
   const uint32_t out_end = out_begin + vword(yc, cfg::kOutLength);
   // Split index i of the reconstructed even/odd stream lives at datum base + 16 i.
-  const uint32_t even_base = frames + 4U * (vword(yc, cfg::kEvenFrameDatum) +
-                                            cfg::kStrip * (vword(yc, cfg::kEvenOffset) -
-                                                           vword(yc, cfg::kEvenBegin)));
-  const uint32_t odd_base = frames + 4U * (vword(yc, cfg::kOddFrameDatum) +
-                                           cfg::kStrip * (vword(yc, cfg::kOddOffset) -
-                                                          vword(yc, cfg::kOddBegin)));
+  const uint32_t even_base =
+      frames + 4U * (vword(yc, cfg::kEvenFrameDatum) +
+                     cfg::kStrip * (vword(yc, cfg::kEvenOffset) - vword(yc, cfg::kEvenBegin)));
+  const uint32_t odd_base =
+      frames + 4U * (vword(yc, cfg::kOddFrameDatum) +
+                     cfg::kStrip * (vword(yc, cfg::kOddOffset) - vword(yc, cfg::kOddBegin)));
   const uint32_t cbw = geom(cfg::kImColBlock);
   const uint32_t rb = geom(cfg::kImRowBlock);
   if (rb > 1U) {
-    // Column-blocked pages (see the host): rows of this strip are row_bytes apart in a page.
+    // Column-blocked pages: rows of this strip are row_bytes apart in a page.
     const uint32_t row_bytes = cbw * cfg::kStripBytes;
     const uint32_t cb = s / cbw;
     const uint32_t col = (s - cb * cbw) * cfg::kStripBytes;
-    const uint32_t page0 = im_base + (p * ((S + cbw - 1U) / cbw) + cb) * cfg::im_row_block_stride(H, rb);
+    const uint32_t page0 =
+        im_base + (p * ((S + cbw - 1U) / cbw) + cb) * cfg::im_row_block_stride(H, rb);
     uint32_t n = out_begin;
 #pragma GCC unroll 1
     while (n < out_end) {
@@ -167,7 +162,7 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
     return;
   }
   const uint32_t column = s * cfg::kStripBytes;
-  const uint32_t stride = im.get_aligned_page_size();  // page + B = next page in the bank
+  const uint32_t stride = im.get_aligned_page_size(); // page + B = next page in the bank
   const uint32_t groups = min_u32(NUM_DRAM_BANKS, out_end - out_begin);
 #pragma GCC unroll 1
   for (uint32_t g = 0; g < groups; ++g) {
@@ -186,9 +181,10 @@ ALWI void inverse_strip(const ImAccessor &im, const uint32_t frames, const uint3
   }
 }
 
-// Interleaves 8 + 8 datums into one 16-datum face row. With the L0 data cache on: one load per
-// 16 B line first (misses), then the rest (hits); the stores are consecutive (merged 16 B writes).
-ALWI void interleave8(const uint32_t out_addr, const uint32_t first_addr, const uint32_t second_addr) {
+// Interleaves 8 + 8 datums into one 16-datum face row. Needs the L0 data cache on: loads touch
+// each 16 B line once before the hits; consecutive stores merge into 16 B writes.
+ALWI void interleave8(const uint32_t out_addr, const uint32_t first_addr,
+                      const uint32_t second_addr) {
   const volatile uint32_t *first = reinterpret_cast<const volatile uint32_t *>(first_addr);
   const volatile uint32_t *second = reinterpret_cast<const volatile uint32_t *>(second_addr);
   volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(out_addr);
@@ -196,18 +192,30 @@ ALWI void interleave8(const uint32_t out_addr, const uint32_t first_addr, const 
   const uint32_t a1 = first[1], a5 = first[5], b1 = second[1], b5 = second[5];
   const uint32_t a2 = first[2], a6 = first[6], b2 = second[2], b6 = second[6];
   const uint32_t a3 = first[3], a7 = first[7], b3 = second[3], b7 = second[7];
-  out[0] = a0; out[1] = b0; out[2] = a1; out[3] = b1;
-  out[4] = a2; out[5] = b2; out[6] = a3; out[7] = b3;
-  out[8] = a4; out[9] = b4; out[10] = a5; out[11] = b5;
-  out[12] = a6; out[13] = b6; out[14] = a7; out[15] = b7;
+  out[0] = a0;
+  out[1] = b0;
+  out[2] = a1;
+  out[3] = b1;
+  out[4] = a2;
+  out[5] = b2;
+  out[6] = a3;
+  out[7] = b3;
+  out[8] = a4;
+  out[9] = b4;
+  out[10] = a5;
+  out[11] = b5;
+  out[12] = a6;
+  out[13] = b6;
+  out[14] = a7;
+  out[15] = b7;
 }
 
-// Inverse pass 1: rows [y0, y0 + nr) (one face-row band) of the image. Output column x has padded
-// index t = lpx + x and comes from stream t & 1 at split index t >> 1. The staging buffer has two
-// halves; each holds whole tiles as [face column 0 rows][face column 1 rows].
+// Inverse pass 1: rows [y0, y0 + nr) of one face-row band; column x (t = lpx + x) comes from
+// stream t & 1 at split index t >> 1. Each staging half holds tiles as [face col 0][face col 1].
 template <typename ImageAccessor>
 ALWI void inverse_rows(const ImageAccessor &image, const uint32_t frames, const uint32_t staging,
-                       const uint32_t staging_bytes, const uint32_t chunk, const uint32_t page_base) {
+                       const uint32_t staging_bytes, const uint32_t chunk,
+                       const uint32_t page_base) {
   const uint32_t H = geom(cfg::kHeight);
   const uint32_t Wt = geom(cfg::kImageTilesPerRow);
   const uint32_t R = geom(cfg::kRowsPerChunk);
@@ -224,8 +232,8 @@ ALWI void inverse_rows(const ImageAccessor &image, const uint32_t frames, const 
   const uint32_t group = half_bytes / tile_bytes;
   const uint32_t even_base = frames + 4U * (hword(cfg::kEvenFrameDatum) + hword(cfg::kEvenOffset) -
                                             hword(cfg::kEvenBegin));
-  const uint32_t odd_base = frames + 4U * (hword(cfg::kOddFrameDatum) + hword(cfg::kOddOffset) -
-                                           hword(cfg::kOddBegin));
+  const uint32_t odd_base =
+      frames + 4U * (hword(cfg::kOddFrameDatum) + hword(cfg::kOddOffset) - hword(cfg::kOddBegin));
   const uint32_t row_bytes = 4U * pitch;
   uint32_t half = 0;
   for (uint32_t tx0 = 0; tx0 < Wt; tx0 += group) {
@@ -233,8 +241,7 @@ ALWI void inverse_rows(const ImageAccessor &image, const uint32_t frames, const 
     const uint32_t buffer = staging + half * half_bytes;
     // The writes issued from this half two groups ago must have left L1.
     noc_async_writes_flushed();
-    // The L0 data cache is not coherent with the packer's writes: invalidate, and switch it off
-    // again before anything polls L1.
+    // L0 data cache is not coherent with packer writes: invalidate, disable before polling L1.
     set_l1_data_cache<true>();
     invalidate_l1_cache();
     for (uint32_t t = 0; t < count; ++t) {
@@ -258,11 +265,12 @@ ALWI void inverse_rows(const ImageAccessor &image, const uint32_t frames, const 
       if (nr == 16U) {
         noc_async_write(src, image.get_noc_addr(page, 2U * h * cfg::kFaceBytes), tile_bytes);
       } else {
-        noc_async_write(src, image.get_noc_addr(page, 2U * h * cfg::kFaceBytes + q * cfg::kStripBytes),
-                        piece);
-        noc_async_write(src + piece,
-                        image.get_noc_addr(page, (2U * h + 1U) * cfg::kFaceBytes + q * cfg::kStripBytes),
-                        piece);
+        noc_async_write(
+            src, image.get_noc_addr(page, 2U * h * cfg::kFaceBytes + q * cfg::kStripBytes), piece);
+        noc_async_write(
+            src + piece,
+            image.get_noc_addr(page, (2U * h + 1U) * cfg::kFaceBytes + q * cfg::kStripBytes),
+            piece);
       }
     }
     half ^= 1U;
@@ -281,7 +289,8 @@ void kernel_main() {
   constexpr uint32_t sem_arrive_id = get_compile_time_arg_val(6);
   constexpr auto output_args = TensorAccessorArgs<7>();
   constexpr auto im_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-  constexpr uint32_t im_page_bytes = get_compile_time_arg_val(im_args.next_compile_time_args_offset());
+  constexpr uint32_t im_page_bytes =
+      get_compile_time_arg_val(im_args.next_compile_time_args_offset());
 
   const uint32_t phase0_begin = get_arg_val<uint32_t>(cfg::kArgPhase0Begin);
   const uint32_t phase0_count = get_arg_val<uint32_t>(cfg::kArgPhase0Count);
@@ -290,11 +299,16 @@ void kernel_main() {
   const uint32_t sets = get_arg_val<uint32_t>(cfg::kArgSets);
   const uint32_t set_bytes = get_arg_val<uint32_t>(cfg::kArgSetBytes);
 
-  const auto out0 = TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
-  const auto out1 = TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
-  const auto out2 = TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
-  const auto out3 = TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
-  const auto im = TensorAccessor(im_args, get_arg_val<uint32_t>(cfg::kArgIntermediate), im_page_bytes);
+  const auto out0 =
+      TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
+  const auto out1 =
+      TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
+  const auto out2 =
+      TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
+  const auto out3 =
+      TensorAccessor(output_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
+  const auto im =
+      TensorAccessor(im_args, get_arg_val<uint32_t>(cfg::kArgIntermediate), im_page_bytes);
 
   CircularBuffer done(cb_done);
   CircularBuffer free_buffer(cb_free);
@@ -314,7 +328,8 @@ void kernel_main() {
     const uint32_t frames = frames_base + (sets > 1 ? (local & 1U) * set_bytes : 0U);
     if (local < phase0_count) {
       uint32_t item = phase0_begin + local * geom(cfg::kItemStride0);
-      const uint32_t im_base = take_image(item, geom(cfg::kItemsPerImage0)) * geom(cfg::kImPagesPerImage);
+      const uint32_t im_base =
+          take_image(item, geom(cfg::kItemsPerImage0)) * geom(cfg::kImPagesPerImage);
       if constexpr (inverse) {
         inverse_strip(im, frames, item, im_base);
       } else {
@@ -342,7 +357,7 @@ void kernel_main() {
                          begin, length, band_base);
       }
     }
-    // The frames may be refilled once the writes have read them; acks are awaited later.
+    // Frames may be refilled once the writes have left L1; acks are awaited later.
     noc_async_writes_flushed();
     done.pop_front(1);
     if (local + sets < total) {

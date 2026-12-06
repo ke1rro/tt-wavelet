@@ -154,14 +154,13 @@ inline void _horizontal_stencil_plus_base_face(const uint32_t h_packed[K], const
   }
 }
 
-// Flat-frame variant: each operand is a full 32x32 FP32 DEST tile unpacked from a flat stream,
-// so face row q holds 16 consecutive stream elements and source B is source A advanced by 16
-// elements (B row q == A row q + 1). Each output face reuses the per-face kernel unchanged, with
-// A/B playing the preceding/current source blocks of the narrow-tile layout.
+// Operands are 32x32 FP32 DEST tiles of consecutive stream elements; source B is source A advanced
+// by 16 elements, so A/B are the preceding/current sources of each output face.
 template <uint8_t K, bool ScaleSource = false, bool ScaleBase = false,
           uint32_t SourceScalePacked = 0, uint32_t BaseScalePacked = 0>
-inline void _horizontal_stencil_plus_base_aligned(const uint32_t h_packed[K], const uint32_t source_a,
-                                               const uint32_t source_b, const uint32_t base) {
+inline void _horizontal_stencil_plus_base_aligned(const uint32_t h_packed[K],
+                                                  const uint32_t source_a, const uint32_t source_b,
+                                                  const uint32_t base) {
   math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
   _lwt_clear_addr_mod_base_();
   TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
@@ -175,12 +174,9 @@ inline void _horizontal_stencil_plus_base_aligned(const uint32_t h_packed[K], co
   TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
 }
 
-// Aligned-tap flat stencil (Blackhole, K <= 3): tap j's source is unpacked into DEST tile 1 + j
-// already shifted so that its element n is the sample tap j multiplies for output n. Every tap is
-// then lane-aligned with the base tile 0, so a tile is 32 groups of 32 lanes of
-// "base + sum_j h_j * tap_j" with no cross-lane movement. Coefficients live in LREGs for the whole
-// tile; the 2-group body is recorded once into the REPLAY buffer and replayed 16 times (ADDR_MOD_6
-// advances the DEST counter by one group pair).
+// Aligned-tap stencil (Blackhole, K <= 3): tap j is unpacked pre-shifted into DEST tile 1 + j,
+// lane-aligned with base tile 0, so each 32-lane group is "base + sum_j h_j * tap_j". The 2-group
+// body is recorded into REPLAY and run 16 times; ADDR_MOD_6 advances DEST by one group pair.
 inline void _aligned_taps_init() {
   _init_sfpu_config_reg();
   addr_mod_t{.dest = {.incr = 0}}.set(ADDR_MOD_7);
@@ -189,16 +185,13 @@ inline void _aligned_taps_init() {
   TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
 }
 
-// The taps run as an SFPLOADMACRO schedule: every tap load also schedules its SFPMAD (and the
-// last one the store), so a group of 32 lanes costs K + 1 issued instructions (K = 3: one extra
-// NOP) where plain issue needs 4 + 2K. The chain is base -> + h0*t0 -> + h1*t1 [-> + h2*t2], each MAD writing the tap
-// register it just loaded; the result is stored over the last tap, so DEST tile K holds the output.
-// A scheduled MAD's VA and VC come from its instruction template, so K <= 2 runs the pair's two
-// groups as two register sets (an odd load address selects LREG4..7) with four templates; K = 3
-// has three templates and runs one group at a time. Delays count cycles; the comments give the
-// issue slot each scheduled instruction executes in (MAD results need one cycle gap).
-template <uint32_t Macro, uint32_t MadBits, uint32_t StoreBits>
-inline void _lm_sequence() {
+// SFPLOADMACRO schedule: each tap load also schedules its SFPMAD (the last one also the store).
+// Chain base -> + h0*t0 -> + h1*t1 [-> + h2*t2], each MAD writing the tap register it loaded; the
+// result is stored over the last tap, so DEST tile K holds the output. A scheduled MAD's VA/VC come
+// from its instruction template: K <= 2 runs two groups as two register sets (odd load address
+// selects LREG4..7) with four templates; K = 3 uses three, one group at a time. Delays count
+// cycles; slot comments give each scheduled op's issue slot (MAD results need a 1-cycle gap).
+template <uint32_t Macro, uint32_t MadBits, uint32_t StoreBits> inline void _lm_sequence() {
   constexpr uint32_t sequence = (MadBits << 8) | (StoreBits << 24);
   if constexpr (StoreBits == 0) {
     TTI_SFPCONFIG(sequence & 0xFFFF, 4 + Macro, 1);
@@ -210,20 +203,19 @@ inline void _lm_sequence() {
 }
 
 constexpr uint32_t lm_mad(const uint32_t delay, const uint32_t templ) {
-  return 0x80U | (delay << 3) | (4U + templ);  // VB := loaded LREG, VD := loaded LREG
+  return 0x80U | (delay << 3) | (4U + templ); // VB := loaded LREG, VD := loaded LREG
 }
 constexpr uint32_t lm_store(const uint32_t delay) { return (delay << 3) | 3U; }
 
-template <uint8_t K>
-inline void _lm_taps_init() {
+template <uint8_t K> inline void _lm_taps_init() {
   _aligned_taps_init();
   // Instruction templates: VD = 12 + i captures the instruction into template i.
   if constexpr (K <= 2) {
     // Group a: t0 -> L0, t1 -> L1, base L2. Group b: t0 -> L4, t1 -> L5, base L6. h0 L3, h1 L7.
-    TTI_SFPMAD(p_sfpu::LREG3, 0, p_sfpu::LREG2, 12, 0);  // L0 = h0 * L0 + L2
-    TTI_SFPMAD(p_sfpu::LREG3, 0, p_sfpu::LREG6, 13, 0);  // L4 = h0 * L4 + L6
-    TTI_SFPMAD(p_sfpu::LREG7, 0, p_sfpu::LREG0, 14, 0);  // L1 = h1 * L1 + L0
-    TTI_SFPMAD(p_sfpu::LREG7, 0, p_sfpu::LREG4, 15, 0);  // L5 = h1 * L5 + L4
+    TTI_SFPMAD(p_sfpu::LREG3, 0, p_sfpu::LREG2, 12, 0); // L0 = h0 * L0 + L2
+    TTI_SFPMAD(p_sfpu::LREG3, 0, p_sfpu::LREG6, 13, 0); // L4 = h0 * L4 + L6
+    TTI_SFPMAD(p_sfpu::LREG7, 0, p_sfpu::LREG0, 14, 0); // L1 = h1 * L1 + L0
+    TTI_SFPMAD(p_sfpu::LREG7, 0, p_sfpu::LREG4, 15, 0); // L5 = h1 * L5 + L4
     TTI_SFPNOP;
     if constexpr (K == 1) {
       _lm_sequence<0, lm_mad(0, 0), lm_store(2)>();
@@ -236,9 +228,9 @@ inline void _lm_taps_init() {
     }
   } else {
     // t0 -> L0, t1 -> L1, t2 -> L2, base L3, h0..h2 in L4..L6.
-    TTI_SFPMAD(p_sfpu::LREG4, 0, p_sfpu::LREG3, 12, 0);  // L0 = h0 * L0 + L3
-    TTI_SFPMAD(p_sfpu::LREG5, 0, p_sfpu::LREG0, 13, 0);  // L1 = h1 * L1 + L0
-    TTI_SFPMAD(p_sfpu::LREG6, 0, p_sfpu::LREG1, 14, 0);  // L2 = h2 * L2 + L1
+    TTI_SFPMAD(p_sfpu::LREG4, 0, p_sfpu::LREG3, 12, 0); // L0 = h0 * L0 + L3
+    TTI_SFPMAD(p_sfpu::LREG5, 0, p_sfpu::LREG0, 13, 0); // L1 = h1 * L1 + L0
+    TTI_SFPMAD(p_sfpu::LREG6, 0, p_sfpu::LREG1, 14, 0); // L2 = h2 * L2 + L1
     TTI_SFPNOP;
     _lm_sequence<0, lm_mad(0, 0), 0>();
     _lm_sequence<1, lm_mad(1, 1), 0>();
@@ -249,8 +241,7 @@ inline void _lm_taps_init() {
   TTI_SFPNOP;
 }
 
-template <uint8_t K>
-inline void _lm_taps_body() {
+template <uint8_t K> inline void _lm_taps_body() {
   constexpr uint32_t fp32 = sfpi::SFPLOAD_MOD0_FMT_FP32;
   if constexpr (K <= 2) {
     // slot: 0 LD L2 | 1 LD L6 | 2 LM t0a (MAD 3) | 3 LM t0b (MAD 4)
@@ -281,8 +272,7 @@ inline void _lm_taps_body() {
   }
 }
 
-template <uint8_t K>
-inline void _lm_taps(const uint32_t h_packed[K]) {
+template <uint8_t K> inline void _lm_taps(const uint32_t h_packed[K]) {
   static_assert(K >= 1 && K <= 3, "aligned-tap stencil supports 1..3 taps");
   constexpr uint32_t kBodyLength = K == 1 ? 4 : (K == 2 ? 6 : 10);
   math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
@@ -323,18 +313,17 @@ inline void hstencil_init() { MATH((ckernel::sfpu::_horizontal_stencil_init()));
 
 template <uint8_t K, bool ScaleSource = false, bool ScaleBase = false,
           uint32_t SourceScalePacked = 0, uint32_t BaseScalePacked = 0>
-inline void hstencil_plus_base_aligned_tile(std::array<uint32_t, K> h_packed, const uint32_t source_a,
-                                         const uint32_t source_b, const uint32_t base) {
+inline void hstencil_plus_base_aligned_tile(std::array<uint32_t, K> h_packed,
+                                            const uint32_t source_a, const uint32_t source_b,
+                                            const uint32_t base) {
   MATH((ckernel::sfpu::_horizontal_stencil_plus_base_aligned<K, ScaleSource, ScaleBase,
-                                                          SourceScalePacked, BaseScalePacked>(
+                                                             SourceScalePacked, BaseScalePacked>(
       h_packed.data(), source_a, source_b, base)));
 }
 
 // SFPLOADMACRO taps: the result lands in DEST tile K (over the last tap), not in the base tile.
-template <uint8_t K>
-inline void lm_taps_init() { MATH((ckernel::sfpu::_lm_taps_init<K>())); }
+template <uint8_t K> inline void lm_taps_init() { MATH((ckernel::sfpu::_lm_taps_init<K>())); }
 
-template <uint8_t K>
-inline void lm_taps_tile(std::array<uint32_t, K> h_packed) {
+template <uint8_t K> inline void lm_taps_tile(std::array<uint32_t, K> h_packed) {
   MATH((ckernel::sfpu::_lm_taps<K>(h_packed.data())));
 }

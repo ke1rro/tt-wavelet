@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Flat-frame 1D reader (Blackhole): per chunk, wait until the writer released the frames, fill
-// the two flat frames with the initial streams (forward: padded even/odd split of the input;
-// inverse: approximation/detail coefficients), then hand the frames to compute. The reader does
-// no per-route work.
+// 1D lifting reader: per chunk, wait until the writer frees the frame set, fill the two frames
+// with the initial streams (forward: padded even/odd split of the input; inverse:
+// approximation/detail coefficients), then signal compute.
 
 #include <cstdint>
 
@@ -46,10 +45,8 @@ ALWI const uint32_t *load_chunk_config(const ConfigAccessor &config, const uint3
   return reinterpret_cast<const uint32_t *>(config_buffer.get_read_ptr());
 }
 
-// Bulk reads in pieces through the staging buffer: read a piece, then copy it out. Measured on
-// Blackhole, issuing the next piece before copying (double buffering with transaction ids) is
-// slower here: every core reads the same single-page input bank, and more bytes in flight only
-// add NoC/DRAM queueing.
+// Bulk reads go through staging one piece at a time (read, barrier, copy out). Not double
+// buffered: all cores read the same single-page input bank, so more in flight only adds queueing.
 #ifndef LWT_PIECE_BYTES
 #define LWT_PIECE_BYTES (4U * 1024U)
 #endif
@@ -77,18 +74,16 @@ ALWI primitives::StickReadCache make_cache(const uint32_t cb_input_cache, const 
                                     input_page_size};
 }
 
-// Forward: write even[even_begin, even_end) and odd[odd_begin, odd_end) of the padded split input
-// contiguously starting at even_addr / odd_addr. Interior split indices (no boundary extension)
-// use bulk DRAM reads into the staging buffer followed by a 16-way unrolled de-interleave.
+// Forward: writes even[even_begin, even_end) and odd[odd_begin, odd_end) of the padded split
+// input to even_addr / odd_addr. Interior indices use bulk reads; edge indices read per sample.
 template <ttwt::operations::wavelet::BoundaryMode Boundary, typename InputAccessor>
 ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_addr,
-                                  const uint32_t odd_addr, const uint32_t cb_input_cache,
-                                  const uint32_t input_length, const uint32_t left_pad,
-                                  const uint32_t even_begin, const uint32_t even_length,
-                                  const uint32_t odd_begin, const uint32_t odd_length,
-                                  const uint32_t input_page, const uint32_t input_page_size,
-                                  const uint32_t staging_addr,
-                                  const uint32_t staging_capacity_bytes) {
+                             const uint32_t odd_addr, const uint32_t cb_input_cache,
+                             const uint32_t input_length, const uint32_t left_pad,
+                             const uint32_t even_begin, const uint32_t even_length,
+                             const uint32_t odd_begin, const uint32_t odd_length,
+                             const uint32_t input_page, const uint32_t input_page_size,
+                             const uint32_t staging_addr, const uint32_t staging_capacity_bytes) {
   auto input_cache = make_cache(cb_input_cache, input_page, input_page_size);
   auto *even_dst = reinterpret_cast<volatile tt_l1_ptr float *>(even_addr);
   auto *odd_dst = reinterpret_cast<volatile tt_l1_ptr float *>(odd_addr);
@@ -120,7 +115,9 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
       auto *odd_out = reinterpret_cast<uint32_t *>(odd_addr) + (fast_begin - odd_begin);
       constexpr uint32_t kMaxPiecePairs = 8192U;
       const uint32_t half_bytes =
-          (staging_capacity_bytes < LWT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U : LWT_PIECE_BYTES) & ~63U;
+          (staging_capacity_bytes < LWT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U
+                                                           : LWT_PIECE_BYTES) &
+          ~63U;
       const uint32_t capacity_pairs = (half_bytes / sizeof(float) - 32U) / 2U;
       const uint32_t piece_pairs =
           (capacity_pairs < kMaxPiecePairs ? capacity_pairs : kMaxPiecePairs) & ~15U;
@@ -154,17 +151,29 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
               const uint32_t v4 = q[4], v5 = q[5], v6 = q[6], v7 = q[7];
               const uint32_t v8 = q[8], v9 = q[9], v10 = q[10], v11 = q[11];
               const uint32_t v12 = q[12], v13 = q[13], v14 = q[14], v15 = q[15];
-              e[k] = v0; o[k] = v1; e[k + 1] = v2; o[k + 1] = v3;
-              e[k + 2] = v4; o[k + 2] = v5; e[k + 3] = v6; o[k + 3] = v7;
-              e[k + 4] = v8; o[k + 4] = v9; e[k + 5] = v10; o[k + 5] = v11;
-              e[k + 6] = v12; o[k + 6] = v13; e[k + 7] = v14; o[k + 7] = v15;
+              e[k] = v0;
+              o[k] = v1;
+              e[k + 1] = v2;
+              o[k + 1] = v3;
+              e[k + 2] = v4;
+              o[k + 2] = v5;
+              e[k + 3] = v6;
+              o[k + 3] = v7;
+              e[k + 4] = v8;
+              o[k + 4] = v9;
+              e[k + 5] = v10;
+              o[k + 5] = v11;
+              e[k + 6] = v12;
+              o[k + 6] = v13;
+              e[k + 7] = v14;
+              o[k + 7] = v15;
             }
             for (; k < pairs; ++k) {
               e[k] = in[2U * k];
               o[k] = in[2U * k + 1U];
             }
           });
-      split_index = fast_end - 1U;  // the loop increment resumes at fast_end
+      split_index = fast_end - 1U; // the loop increment resumes at fast_end
       continue;
     }
     if (split_index >= even_begin && split_index < even_end) {
@@ -182,16 +191,18 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
 // Inverse: copy coefficients [input_begin, input_begin + output_length) into output_addr.
 template <typename InputAccessor>
 ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &input,
-                                  const uint32_t input_length, const uint32_t input_begin,
-                                  const uint32_t output_addr, const uint32_t output_length,
-                                  const uint32_t cb_input_cache, const uint32_t input_page,
-                                  const uint32_t input_page_size,
-                                  const uint32_t staging_capacity_bytes) {
+                             const uint32_t input_length, const uint32_t input_begin,
+                             const uint32_t output_addr, const uint32_t output_length,
+                             const uint32_t cb_input_cache, const uint32_t input_page,
+                             const uint32_t input_page_size,
+                             const uint32_t staging_capacity_bytes) {
   if (staging_capacity_bytes >= 256U * sizeof(float)) {
     constexpr uint32_t kStick = ttwt::operations::wavelet::device_protocol::kStickBytes;
     constexpr uint32_t kMaxPiece = 8192U;
     const uint32_t half_bytes =
-        (staging_capacity_bytes < LWT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U : LWT_PIECE_BYTES) & ~63U;
+        (staging_capacity_bytes < LWT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U
+                                                         : LWT_PIECE_BYTES) &
+        ~63U;
     const uint32_t capacity_piece = (half_bytes / sizeof(float) - 64U) & ~15U;
     const uint32_t piece = capacity_piece < kMaxPiece ? capacity_piece : kMaxPiece;
     const uint32_t piece_count = (output_length + piece - 1U) / piece;
@@ -229,8 +240,14 @@ ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &i
           for (; j + 8U <= n; j += 8U) {
             const uint32_t v0 = in[j], v1 = in[j + 1], v2 = in[j + 2], v3 = in[j + 3];
             const uint32_t v4 = in[j + 4], v5 = in[j + 5], v6 = in[j + 6], v7 = in[j + 7];
-            dst[j] = v0; dst[j + 1] = v1; dst[j + 2] = v2; dst[j + 3] = v3;
-            dst[j + 4] = v4; dst[j + 5] = v5; dst[j + 6] = v6; dst[j + 7] = v7;
+            dst[j] = v0;
+            dst[j + 1] = v1;
+            dst[j + 2] = v2;
+            dst[j + 3] = v3;
+            dst[j + 4] = v4;
+            dst[j + 5] = v5;
+            dst[j + 6] = v6;
+            dst[j + 7] = v7;
           }
           for (; j < n; ++j) {
             dst[j] = in[j];
@@ -241,7 +258,8 @@ ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &i
   auto *out = reinterpret_cast<float *>(output_addr);
   auto input_cache = make_cache(cb_input_cache, input_page, input_page_size);
   for (uint32_t index = 0; index < output_length; ++index) {
-    out[index] = primitives::read_source_value(input, input_cache, input_begin + index, input_length);
+    out[index] =
+        primitives::read_source_value(input, input_cache, input_begin + index, input_length);
   }
   primitives::release_cache(input_cache);
 }
@@ -257,8 +275,7 @@ void kernel_main() {
   const uint32_t chunk_count = get_arg_val<uint32_t>(5);
   const uint32_t chunks_per_sample = get_arg_val<uint32_t>(6);
   const uint32_t input_pages_per_sample = get_arg_val<uint32_t>(7);
-  // Frame sets: chunk i uses set i % sets, so with two sets the reader fills chunk i + 1 while
-  // compute and the writer still work on chunk i.
+  // Chunk i uses frame set i % sets; with two sets chunk i + 1 is filled while chunk i drains.
   const uint32_t sets = get_arg_val<uint32_t>(8);
   const uint32_t set_bytes = get_arg_val<uint32_t>(9);
 
@@ -296,7 +313,8 @@ void kernel_main() {
     const uint32_t batch_index = global_work_item / chunks_per_sample;
     const uint32_t global_chunk = global_work_item - batch_index * chunks_per_sample;
     const uint32_t input_page = batch_index * input_pages_per_sample;
-    const uint32_t *chunk = load_chunk_config(config_args, chunk_config_addr, cb_config, global_chunk);
+    const uint32_t *chunk =
+        load_chunk_config(config_args, chunk_config_addr, cb_config, global_chunk);
     const uint32_t begin0 = chunk[kInitBegin0];
     const uint32_t length0 = chunk[kInitLength0];
     const uint32_t addr0 = frames_addr + chunk[kInitDatum0] * sizeof(float);
@@ -309,15 +327,15 @@ void kernel_main() {
       const auto input1 = TensorAccessor(input1_args, input1_or_length, input_page_size);
       const uint32_t coefficient_length = input_length_or_left_pad;
       initialize_inverse(staging_addr, input0, coefficient_length, begin0, addr0, length0,
-                              cb_input_cache, input_page, input_page_size, staging_bytes);
+                         cb_input_cache, input_page, input_page_size, staging_bytes);
       initialize_inverse(staging_addr, input1, coefficient_length, begin1, addr1, length1,
-                              cb_input_cache, input_page, input_page_size, staging_bytes);
+                         cb_input_cache, input_page, input_page_size, staging_bytes);
     } else {
       const uint32_t input_length = input1_or_length;
       const uint32_t left_pad = input_length_or_left_pad;
       initialize_forward<boundary_mode>(input0, addr0, addr1, cb_input_cache, input_length,
-                                             left_pad, begin0, length0, begin1, length1, input_page,
-                                             input_page_size, staging_addr, staging_bytes);
+                                        left_pad, begin0, length0, begin1, length1, input_page,
+                                        input_page_size, staging_addr, staging_bytes);
     }
     ready_buffer.reserve_back(1);
     ready_buffer.push_back(1);

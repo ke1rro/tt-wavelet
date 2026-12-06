@@ -240,10 +240,6 @@ void validate_inverse_inputs_2d(const Ilwt2DParams &operation_attributes,
   }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Flat-frame 2D path (Blackhole). See planner/plan_2d.hpp and the lwt_flat2d_* kernels.
-// ---------------------------------------------------------------------------------------------
-
 constexpr uint32_t kFramesCb = tt::CBIndex::c_0;
 constexpr uint32_t kReadyCb = tt::CBIndex::c_1;
 constexpr uint32_t kRouteCb = tt::CBIndex::c_2;
@@ -263,12 +259,12 @@ constexpr const char *kComputeKernel = "compute/lwt_compute.cpp";
 
 // Bytes of one frame set: two sets share a CB of 16 B pages (at most 65535 pages).
 [[nodiscard]] uint64_t set_budget_2d(const uint32_t available_l1_bytes) {
-  const uint64_t fixed =
-      kReservedL1Bytes + kReaderStagingBytes + kWriterStagingBytes;
+  const uint64_t fixed = kReservedL1Bytes + kReaderStagingBytes + kWriterStagingBytes;
   if (available_l1_bytes <= fixed + 64U * 1024U) {
     return 0;
   }
-  constexpr uint64_t kMaxFramesBytes = uint64_t{65535} * frame_protocol::kPageElements * sizeof(float);
+  constexpr uint64_t kMaxFramesBytes =
+      uint64_t{65535} * frame_protocol::kPageElements * sizeof(float);
   return std::min<uint64_t>(available_l1_bytes - fixed, kMaxFramesBytes) / kFrameSets;
 }
 
@@ -279,16 +275,15 @@ constexpr const char *kComputeKernel = "compute/lwt_compute.cpp";
          tensor.layout() == ttnn::Layout::TILE && buffer->page_size() == kTileBytes;
 }
 
-// Horizontal pass: rows per chunk R (divides 16 so a chunk stays in one face-row band). Prefer the
-// largest R that fits the set budget and still gives every core `min_chunks` chunks.
+// Horizontal pass: rows per chunk divide 16 so a chunk stays in one face-row band. Prefer the
+// largest count that fits the set budget and still gives every core kMinChunks chunks.
 template <typename MakeRows>
-[[nodiscard]] std::optional<AxisFramePlan> pick_rows_plan(MakeRows &&make_rows,
-                                                         const uint32_t height,
-                                                         const uint32_t cores,
-                                                         const uint64_t budget) {
+[[nodiscard]] std::optional<AxisFramePlan>
+pick_rows_plan(MakeRows &&make_rows, const uint32_t height, const uint32_t cores,
+               const uint64_t budget) {
   constexpr uint32_t kMinChunks = 2;
   const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * kMinChunks));
-  // At most 8 rows: more, smaller chunks pipeline better than 16 (measured at 3200..10240).
+  // At most 8 rows: more, smaller chunks pipeline better than 16-row ones.
   for (const uint32_t rows : {8U, 4U, 2U, 1U}) {
     if (rows > target && rows != 1U) {
       continue;
@@ -301,17 +296,14 @@ template <typename MakeRows>
   return std::nullopt;
 }
 
-// Vertical pass: y chunks per strip; at least enough units for `min_units` per core.
+// Vertical pass: y chunks per strip, enough for kMinUnits units per core.
 template <typename MakeStrips>
-[[nodiscard]] std::optional<AxisFramePlan> pick_strip_plan(MakeStrips &&make_strips,
-                                                          const size_t out_len,
-                                                          const uint32_t strip_planes,
-                                                          const uint32_t cores,
-                                                          const uint64_t budget,
-                                                          const size_t granule) {
+[[nodiscard]] std::optional<AxisFramePlan>
+pick_strip_plan(MakeStrips &&make_strips, const size_t out_len, const uint32_t strip_planes,
+                const uint32_t cores, const uint64_t budget, const size_t granule) {
   constexpr uint32_t kMinUnits = 2;
   const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, granule));
-  // At least two y chunks: whole-height units pipeline poorly (measured at 5792).
+  // At least two y chunks: whole-height units pipeline poorly.
   size_t chunks = std::max<size_t>(
       2, tt::div_up(size_t{cores} * kMinUnits, size_t{std::max<uint32_t>(1, strip_planes)}));
   for (chunks = std::min(chunks, max_chunks);; ++chunks) {
@@ -355,7 +347,7 @@ struct Program2D {
 
 [[nodiscard]] tt::tt_metal::WorkloadDescriptor
 build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Program2D &io,
-                      const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+                  const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   tt::tt_metal::WorkloadDescriptor workload;
   const auto &horizontal = io.inverse ? io.phase1 : io.phase0;
   const auto &vertical = io.inverse ? io.phase0 : io.phase1;
@@ -365,11 +357,9 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
   std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
       mesh_device, active, "2D active core count exceeds the worker grid");
   const auto core_set = core_range_set(cores);
-  // Balanced item sets; a pass may have fewer items than cores. Pass 1 is interleaved (core k
-  // runs items k, k + cores, ...): at any time the cores work on neighbouring rows / strips, so
-  // their 64 B intermediate accesses land in the same DRAM rows instead of ~items/cores rows
-  // apart. Pass 0 stays contiguous (interleaving it measured slower for the inverse).
-  constexpr uint32_t interleave_mask = 0b10;  // bit = pass
+  // Pass 1 is interleaved (core k runs items k, k + cores, ...) so the cores' concurrent 64 B
+  // intermediate accesses share DRAM rows. Pass 0 stays contiguous: interleaving slows the inverse.
+  constexpr uint32_t interleave_mask = 0b10; // bit = pass
   const auto partition = [&](const uint32_t items, const uint32_t interleave) {
     std::vector<CoreChunkWork> work;
     const uint32_t count = static_cast<uint32_t>(cores.size());
@@ -388,8 +378,8 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
   const auto work0 = partition(io.phase0_items, interleave_mask & 1U);
   const auto work1 = partition(io.phase1_items, interleave_mask & 2U);
 
-  auto intermediate =
-      wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages, io.im_page_bytes);
+  auto intermediate = wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages,
+                                                                          io.im_page_bytes);
   tt::tt_metal::Buffer *im_buffer = intermediate->get_backing_buffer();
   workload.buffers.push_back({intermediate, im_buffer});
 
@@ -413,16 +403,25 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
         .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0});
   }
 
-  std::vector<uint32_t> reader_compile = {
-      kReadyCb, kFreeCb, kFramesCb, kReaderStagingCb,
-      kReaderStagingBytes, static_cast<uint32_t>(io.inverse), kSemArrive, kSemGo};
+  std::vector<uint32_t> reader_compile = {kReadyCb,
+                                          kFreeCb,
+                                          kFramesCb,
+                                          kReaderStagingCb,
+                                          kReaderStagingBytes,
+                                          static_cast<uint32_t>(io.inverse),
+                                          kSemArrive,
+                                          kSemGo};
   tt::tt_metal::TensorAccessorArgs(*io.inputs[0]).append_to(reader_compile);
   tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(reader_compile);
   reader_compile.push_back(io.im_page_bytes);
   reader_compile.push_back(static_cast<uint32_t>(io.boundary_mode));
-  std::vector<uint32_t> writer_compile = {
-      kDoneCb, kFreeCb, kFramesCb, kWriterStagingCb,
-      kWriterStagingBytes, static_cast<uint32_t>(io.inverse), kSemArrive};
+  std::vector<uint32_t> writer_compile = {kDoneCb,
+                                          kFreeCb,
+                                          kFramesCb,
+                                          kWriterStagingCb,
+                                          kWriterStagingBytes,
+                                          static_cast<uint32_t>(io.inverse),
+                                          kSemArrive};
   tt::tt_metal::TensorAccessorArgs(*io.outputs[0]).append_to(writer_compile);
   tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(writer_compile);
   writer_compile.push_back(io.im_page_bytes);
@@ -563,7 +562,8 @@ template <typename Scheme>
   const uint32_t H = shape.height;
   const uint32_t W = shape.width;
   const auto signal = [](const uint32_t length) {
-    return SignalBuffer{.length = length, .stick_width = kStickWidth, .element_size_bytes = sizeof(float)};
+    return SignalBuffer{
+        .length = length, .stick_width = kStickWidth, .element_size_bytes = sizeof(float)};
   };
   const LiftingForwardPlan y_plan =
       make_forward_lifting_plan<Scheme>(signal(H), operation_attributes.boundary_mode);
@@ -587,13 +587,13 @@ template <typename Scheme>
   auto rows = pick_rows_plan(
       [&](const uint32_t r) {
         return make_forward_axis_plan(x_plan, Scheme::delay_even, Scheme::delay_odd,
-                                           x_plan.output_length, 1, r);
+                                      x_plan.output_length, 1, r);
       },
       H, cores, budget);
   auto cols = pick_strip_plan(
       [&](const size_t len) {
         return make_forward_axis_plan(y_plan, Scheme::delay_even, Scheme::delay_odd, len,
-                                           lwt_2d_config::kStrip, 1);
+                                      lwt_2d_config::kStrip, 1);
       },
       y_plan.output_length, 2U * strips, cores, budget, 32);
   TT_FATAL(rows && cols && rows->chunk_count == 1,
@@ -607,9 +607,11 @@ template <typename Scheme>
   const uint32_t lpx = left_pad_2d(x_plan);
   const uint32_t *words = rows->chunk_words.data();
   const auto covers = [](const uint32_t begin, const uint32_t length, const uint32_t lo,
-                         const uint32_t hi) { return lo >= hi || (begin <= lo && hi <= begin + length); };
-  if (!covers(words[frame_protocol::kInitBegin0], words[frame_protocol::kInitLength0], (lpx + 1) / 2,
-              (lpx + W + 1) / 2) ||
+                         const uint32_t hi) {
+    return lo >= hi || (begin <= lo && hi <= begin + length);
+  };
+  if (!covers(words[frame_protocol::kInitBegin0], words[frame_protocol::kInitLength0],
+              (lpx + 1) / 2, (lpx + W + 1) / 2) ||
       !covers(words[frame_protocol::kInitBegin1], words[frame_protocol::kInitLength1], lpx / 2,
               (lpx + W) / 2)) {
     TT_THROW("2D DWT width {} is too small for {}: the x extension reaches past the stored samples",
@@ -649,21 +651,19 @@ template <typename Scheme>
   io.geometry[lwt_2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
   io.geometry[lwt_2d_config::kBandPages] = tt::div_up(cy, 32U) * tt::div_up(cx, 32U);
   io.geometry[lwt_2d_config::kImPagesPerImage] = im_pages_per_image;
-  // Column pages hold ceil(H / 2) strip rows. Their pitch is padded to an odd multiple of 8 KiB:
-  // at H = 4096 / 8192 / 10240 the natural 128 / 256 / 320 KiB pitch keeps neighbouring pages of a
-  // bank on the same DRAM bank bits, and concurrent strips conflict. Measured granules: 1 KiB
-  // removes most of the conflict, 8-16 KiB is best, 32 KiB is slower again.
+  // Column pages hold ceil(H / 2) strip rows, padded to an odd multiple of 8 KiB: pitches like
+  // 128 / 256 / 320 KiB keep neighbouring pages on the same DRAM bank bits, so strips conflict.
   constexpr uint32_t kColumnPageGranule = 8192;
-  const uint32_t column_page_granules = tt::div_up(tt::div_up(H, 2U) * lwt_2d_config::kStripBytes,
-                                                   kColumnPageGranule);
+  const uint32_t column_page_granules =
+      tt::div_up(tt::div_up(H, 2U) * lwt_2d_config::kStripBytes, kColumnPageGranule);
   io.im_page_bytes = (column_page_granules | 1U) * kColumnPageGranule;
   return build_workload_2d(mesh_device, io, tensor_coords);
 }
 
 template <typename Scheme>
-[[nodiscard]] tt::tt_metal::WorkloadDescriptor build_inverse_workload_2d(
-    const Ilwt2DParams &operation_attributes, const Ilwt2DInputs &tensor_args,
-    ttnn::Tensor &output, const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+[[nodiscard]] tt::tt_metal::WorkloadDescriptor
+build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2DInputs &tensor_args,
+                          ttnn::Tensor &output, const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   auto &mesh_device = *tensor_args.ll.device();
   // The inverse only undoes the lifting steps on the coefficients (no signal extension), so every
   // boundary mode runs the same program; the mode only shapes the plan through the forward trace.
@@ -678,10 +678,10 @@ template <typename Scheme>
   using InverseScheme = typename Scheme::inverse;
   const uint32_t H = operation_attributes.output_height;
   const uint32_t W = operation_attributes.output_width;
-  const LiftingInversePlan y_inv = make_inverse_lifting_plan<Scheme>(
-      H, band.height, operation_attributes.boundary_mode);
-  const LiftingInversePlan x_inv = make_inverse_lifting_plan<Scheme>(
-      W, band.width, operation_attributes.boundary_mode);
+  const LiftingInversePlan y_inv =
+      make_inverse_lifting_plan<Scheme>(H, band.height, operation_attributes.boundary_mode);
+  const LiftingInversePlan x_inv =
+      make_inverse_lifting_plan<Scheme>(W, band.width, operation_attributes.boundary_mode);
   TT_FATAL(frame_plan_supported(y_inv.forward_trace) && frame_plan_supported(x_inv.forward_trace),
            "2D IDWT output {}x{} is too small for {}: a lifting step needs more samples than one "
            "split stream holds",
@@ -694,7 +694,7 @@ template <typename Scheme>
   auto cols = pick_strip_plan(
       [&](const size_t len) {
         return make_inverse_axis_plan(y_inv, Scheme::delay_even, Scheme::delay_odd, len,
-                                           lwt_2d_config::kStrip, 1);
+                                      lwt_2d_config::kStrip, 1);
       },
       H, 2U * strips, cores, budget, 64);
   auto rows = pick_rows_plan(
@@ -712,9 +712,12 @@ template <typename Scheme>
   // coefficient index must agree mod 16, and the runs must stay inside the intermediate row.
   const uint32_t *words = rows->chunk_words.data();
   for (const uint32_t stream : {0U, 1U}) {
-    const uint32_t begin = words[stream == 0 ? frame_protocol::kInitBegin0 : frame_protocol::kInitBegin1];
-    const uint32_t length = words[stream == 0 ? frame_protocol::kInitLength0 : frame_protocol::kInitLength1];
-    const uint32_t datum = words[stream == 0 ? frame_protocol::kInitDatum0 : frame_protocol::kInitDatum1];
+    const uint32_t begin =
+        words[stream == 0 ? frame_protocol::kInitBegin0 : frame_protocol::kInitBegin1];
+    const uint32_t length =
+        words[stream == 0 ? frame_protocol::kInitLength0 : frame_protocol::kInitLength1];
+    const uint32_t datum =
+        words[stream == 0 ? frame_protocol::kInitDatum0 : frame_protocol::kInitDatum1];
     if ((datum - begin) % 16 != 0 || datum < begin % 16 ||
         tt::round_up(begin + length, 16U) > strips * lwt_2d_config::kStrip) {
       TT_THROW("2D IDWT output width {} is not supported for {}: coefficient rows do not align "
@@ -747,12 +750,8 @@ template <typename Scheme>
   io.inputs = {tensor_args.ll.buffer(), tensor_args.lh.buffer(), tensor_args.hl.buffer(),
                tensor_args.hh.buffer()};
   io.outputs = {output.buffer(), output.buffer(), output.buffer(), output.buffer()};
-  // Column-blocked intermediate: plane p, column block cb (im_col_block strips) and row block
-  // (im_row_block rows) form one page of rows of cb's strips. Pass 0 writes one 64 B strip row
-  // per output row; in a narrow block consecutive rows sit cbw * 64 B apart instead of a whole
-  // image row, so their writes share DRAM rows. Pass 1 still reads every row run straight into
-  // its frame. cbw = strips with one row per page is the plain row-major layout.
-  // 32 x 16 measured best (column blocks of 2..8 and 64 strips were slower).
+  // Column-blocked intermediate: a page holds im_row_block rows of one plane's im_col_block strips,
+  // so pass 0's consecutive 64 B row writes sit im_col_block * 64 B apart and share DRAM rows.
   constexpr uint32_t im_row_block = 32;
   const uint32_t im_col_block = std::min<uint32_t>(16U, strips);
   io.geometry[lwt_2d_config::kImColBlock] = im_col_block;

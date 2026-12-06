@@ -153,7 +153,6 @@ void add_circular_buffer(tt::tt_metal::ProgramDescriptor &descriptor,
   });
 }
 
-
 void validate_1d_tensor(const ttnn::Tensor &tensor, const char *tensor_name) {
   wavelet_tensor_validation::validate_device_tensor(tensor, tensor_name);
   TT_FATAL(tensor.layout() == ttnn::Layout::ROW_MAJOR, "{} must use ROW_MAJOR layout", tensor_name);
@@ -199,10 +198,6 @@ void validate_preallocated_output(const ttnn::Tensor &output,
            output.buffer()->size(), expected_spec.compute_packed_buffer_size_bytes());
 }
 
-// ---------------------------------------------------------------------------------------------
-// Flat-frame 1D path (Blackhole). See planner/frame_plan.hpp and kernels/compute/lwt_flat_compute.
-// ---------------------------------------------------------------------------------------------
-
 constexpr uint32_t kFramesCb = tt::CBIndex::c_0;
 constexpr uint32_t kReadyCb = tt::CBIndex::c_1;
 constexpr uint32_t kRouteCb = tt::CBIndex::c_2;
@@ -213,30 +208,25 @@ constexpr uint32_t kReaderConfigCb = tt::CBIndex::c_6;
 constexpr uint32_t kWriterConfigCb = tt::CBIndex::c_7;
 constexpr uint32_t kInputCacheCb = tt::CBIndex::c_8;
 constexpr uint32_t kInterleaveCb = tt::CBIndex::c_9;
-constexpr uint32_t kStagingBytes = 4U * 1024U + 256U;  // one 4 KiB DMA piece (measured best)
+constexpr uint32_t kStagingBytes = 4U * 1024U + 256U; // 4 KiB DMA piece + 256 B reader slack
 constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 
-// Frame sets per core: 2 double-buffers chunks so reader, compute and writer overlap.
-[[nodiscard]] uint32_t frame_sets() {
-  return 2;
-}
+// Two frame sets double-buffer chunks so reader, compute and writer overlap.
+[[nodiscard]] uint32_t frame_sets() { return 2; }
 
-// Minimum chunks per core: more chunks shorten the pipeline fill/drain of the double-buffered
-// frames but add halo, block rounding and per-chunk synchronization. Measured on Blackhole p150
-// (10M and 33.5M samples, bior3.9/coif5/coif17): the forward is flat from 8 chunks per core; the
-// inverse, whose interleaving writer is the slowest stage, keeps improving down to ~8K output
-// samples per chunk.
+// More chunks shorten pipeline fill/drain but add halo and per-chunk sync. The inverse, whose
+// interleaving writer is the slowest stage, also limits chunks to ~8K samples each.
 [[nodiscard]] uint32_t chunks_per_core(const uint32_t sets, const bool inverse,
-                                            const size_t samples_per_core) {
+                                       const size_t samples_per_core) {
   if (sets < 2) {
     return 1;
   }
   constexpr uint32_t kMinChunks = 8;
   constexpr size_t kInverseChunkSamples = 8192;
-  const uint32_t policy =
-      inverse ? static_cast<uint32_t>(std::max<size_t>(
-                    kMinChunks, tt::div_up(samples_per_core, kInverseChunkSamples)))
-              : kMinChunks;
+  const uint32_t policy = inverse
+                              ? static_cast<uint32_t>(std::max<size_t>(
+                                    kMinChunks, tt::div_up(samples_per_core, kInverseChunkSamples)))
+                              : kMinChunks;
   return policy;
 }
 
@@ -244,7 +234,8 @@ constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
   TT_FATAL(available_l1_bytes > kReservedL1Bytes + 64U * 1024U,
            "1D DWT needs more free L1 than the {} bytes available", available_l1_bytes);
   // The frames CB uses 16 B pages and a CB holds at most 65535 pages.
-  constexpr uint64_t kMaxFramesBytes = uint64_t{65535} * frame_protocol::kPageElements * sizeof(float);
+  constexpr uint64_t kMaxFramesBytes =
+      uint64_t{65535} * frame_protocol::kPageElements * sizeof(float);
   return std::min<uint64_t>(uint64_t{available_l1_bytes} - kReservedL1Bytes, kMaxFramesBytes);
 }
 
@@ -289,30 +280,21 @@ struct ProgramInputs {
                       device_protocol::kStickBytes);
 
   std::vector<uint32_t> reader_compile_args = {
-      kReaderConfigCb,
-      kInputCacheCb,
-      kReadyCb,
-      kFreeCb,
-      kFramesCb,
-      kStagingCb,
-      kStagingBytes,
-      static_cast<uint32_t>(io.inverse),
-      io.boundary_mode,
-      io.input0->page_size(),
+      kReaderConfigCb,  kInputCacheCb,
+      kReadyCb,         kFreeCb,
+      kFramesCb,        kStagingCb,
+      kStagingBytes,    static_cast<uint32_t>(io.inverse),
+      io.boundary_mode, io.input0->page_size(),
   };
   tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(reader_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.input0).append_to(reader_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.input1).append_to(reader_compile_args);
 
   std::vector<uint32_t> writer_compile_args = {
-      kWriterConfigCb,
-      kDoneCb,
-      kFreeCb,
-      kFramesCb,
-      kInterleaveCb,
-      io.output0->page_size(),
-      interleave_sticks,
-      static_cast<uint32_t>(io.inverse),
+      kWriterConfigCb,   kDoneCb,
+      kFreeCb,           kFramesCb,
+      kInterleaveCb,     io.output0->page_size(),
+      interleave_sticks, static_cast<uint32_t>(io.inverse),
   };
   tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(writer_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.output0).append_to(writer_compile_args);
@@ -442,18 +424,15 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
       mesh_device, "LWT requires at least one hardware worker core");
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{input_shape.batch_count})));
-  const FramePlan plan =
-      make_forward_frame_plan(full_plan, Scheme::delay_even, Scheme::delay_odd,
-                             sample_cores * chunks_per_core(
-                                                frame_sets(), false,
-                                                tt::div_up(size_t{input_shape.length}, sample_cores)),
-                             sample_cores,
-                             frames_budget(operation_attributes.available_l1_bytes) /
-                                 frame_sets());
+  const FramePlan plan = make_forward_frame_plan(
+      full_plan, Scheme::delay_even, Scheme::delay_odd,
+      sample_cores * chunks_per_core(frame_sets(), false,
+                                     tt::div_up(size_t{input_shape.length}, sample_cores)),
+      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
   constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
   TT_FATAL(plan.routes.size() == expected_route_count,
-           "DWT planner produced {} routes, but the kernel ABI requires {}",
-           plan.routes.size(), expected_route_count);
+           "DWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
+           expected_route_count);
 
   tt::tt_metal::WorkloadDescriptor workload;
   const uint32_t chunks_per_sample = plan.chunk_count;
@@ -492,8 +471,8 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
   const uint32_t l1_alignment_bytes =
       mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
   auto descriptor = create_program_descriptor(
-      core_range_set(cores), io, plan, chunk_config->get_backing_buffer(), work,
-      chunks_per_sample, input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
+      core_range_set(cores), io, plan, chunk_config->get_backing_buffer(), work, chunks_per_sample,
+      input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
   ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
                                          static_cast<uint32_t>(tensor_coords.ranges().size())};
   wavelet_program_utils::append_program_to_mesh_ranges(
@@ -524,19 +503,16 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
       mesh_device, "LWT requires at least one hardware worker core");
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{coefficient_shape.batch_count})));
-  const FramePlan plan =
-      make_inverse_frame_plan(full_plan, Scheme::delay_even, Scheme::delay_odd,
-                             sample_cores * chunks_per_core(
-                                                frame_sets(), true,
-                                                tt::div_up(size_t{operation_attributes.original_length},
-                                                           sample_cores)),
-                             sample_cores,
-                             frames_budget(operation_attributes.available_l1_bytes) /
-                                 frame_sets());
+  const FramePlan plan = make_inverse_frame_plan(
+      full_plan, Scheme::delay_even, Scheme::delay_odd,
+      sample_cores *
+          chunks_per_core(frame_sets(), true,
+                          tt::div_up(size_t{operation_attributes.original_length}, sample_cores)),
+      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
   constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
   TT_FATAL(plan.routes.size() == expected_route_count,
-           "IDWT planner produced {} routes, but the kernel ABI requires {}",
-           plan.routes.size(), expected_route_count);
+           "IDWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
+           expected_route_count);
 
   tt::tt_metal::WorkloadDescriptor workload;
   const uint32_t chunks_per_sample = plan.chunk_count;
@@ -577,8 +553,8 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
   const uint32_t l1_alignment_bytes =
       mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
   auto descriptor = create_program_descriptor(
-      core_range_set(cores), io, plan, chunk_config->get_backing_buffer(), work,
-      chunks_per_sample, input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
+      core_range_set(cores), io, plan, chunk_config->get_backing_buffer(), work, chunks_per_sample,
+      input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
   ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
                                          static_cast<uint32_t>(tensor_coords.ranges().size())};
   wavelet_program_utils::append_program_to_mesh_ranges(

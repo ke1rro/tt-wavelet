@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Flat-frame 1D writer (Blackhole): per chunk, wait until compute finished every route, write
-// the final streams from the frames to DRAM, then release the frames to the reader.
-//   forward: both bands are stick-aligned runs of a flat frame -> one NoC write per 128 B stick.
-//   inverse: interleave the reconstructed even/odd frames into output sticks.
+// 1D lifting writer: per chunk, wait for compute, write the final streams from the frames to
+// DRAM, then release the frame set to the reader.
+//   forward: both bands are stick-aligned frame runs, one NoC write per 128 B stick.
+//   inverse: the reconstructed even/odd frames are interleaved into output sticks.
 
 #include <cstdint>
 
@@ -59,10 +59,9 @@ ALWI void load_chunk_words(const ConfigAccessor &config, const uint32_t config_a
   config_buffer.pop_front(1);
 }
 
-// Writes `count` whole sticks from L1 (l1_src + i * kStickBytes) to pages first_page + i.
-// Interleaved DRAM puts page p + kBanks in the same bank as page p, one aligned page further on, so
-// each bank residue gets one NoC state and then a register-light write per stick. The bank stride
-// is verified at runtime; any other layout takes the generic per-page path.
+// Writes `count` sticks from l1_src to pages first_page + i. Pages p and p + kBanks share a DRAM
+// bank, so each bank residue gets one stateful NoC setup. The stride is checked at runtime; any
+// other layout takes the per-page path.
 template <typename DstAccessor>
 ALWI void write_sticks(const DstAccessor &dst, const uint32_t first_page, const uint32_t l1_src,
                        const uint32_t count) {
@@ -103,7 +102,7 @@ ALWI void write_sticks(const DstAccessor &dst, const uint32_t first_page, const 
   }
 }
 
-// Writes band elements [out_begin, out_begin + length) from a flat L1 run (stick aligned).
+// Writes band elements [out_begin, out_begin + length) from a stick-aligned L1 run.
 template <typename DstAccessor>
 ALWI void write_band(const DstAccessor &dst, const uint32_t output_page, const uint32_t l1_addr,
                      const uint32_t out_begin, const uint32_t length) {
@@ -114,13 +113,12 @@ ALWI void write_band(const DstAccessor &dst, const uint32_t output_page, const u
   if (tail != 0) {
     Noc noc;
     noc.async_write(CoreLocalMem<uint32_t>(l1_addr + full_sticks * kStickBytes), dst,
-                    tail * sizeof(float), {},
-                    {.page_id = output_page + first_stick + full_sticks});
+                    tail * sizeof(float), {}, {.page_id = output_page + first_stick + full_sticks});
   }
 }
 
-// out[2j] = first[j], out[2j + 1] = second[j] for one 32-element stick; loads are batched ahead
-// of the stores so the in-order core keeps several L1 loads in flight.
+// out[2j] = first[j], out[2j + 1] = second[j] for one stick. Loads are grouped before the stores
+// so the in-order core keeps several L1 loads in flight.
 ALWI void interleave_stick(uint32_t *__restrict out, const uint32_t *__restrict first,
                            const uint32_t *__restrict second) {
 #pragma GCC unroll 2
@@ -130,14 +128,27 @@ ALWI void interleave_stick(uint32_t *__restrict out, const uint32_t *__restrict 
     const uint32_t b0 = second[j], b1 = second[j + 1], b2 = second[j + 2], b3 = second[j + 3];
     const uint32_t b4 = second[j + 4], b5 = second[j + 5], b6 = second[j + 6], b7 = second[j + 7];
     uint32_t *o = out + 2U * j;
-    o[0] = a0; o[1] = b0; o[2] = a1; o[3] = b1; o[4] = a2; o[5] = b2; o[6] = a3; o[7] = b3;
-    o[8] = a4; o[9] = b4; o[10] = a5; o[11] = b5; o[12] = a6; o[13] = b6; o[14] = a7; o[15] = b7;
+    o[0] = a0;
+    o[1] = b0;
+    o[2] = a1;
+    o[3] = b1;
+    o[4] = a2;
+    o[5] = b2;
+    o[6] = a3;
+    o[7] = b3;
+    o[8] = a4;
+    o[9] = b4;
+    o[10] = a5;
+    o[11] = b5;
+    o[12] = a6;
+    o[13] = b6;
+    o[14] = a7;
+    o[15] = b7;
   }
 }
 
-// out[n] for n in [output_begin, output_end): padded = left_pad + n, split = padded / 2;
-// even padded index -> even frame, odd -> odd frame. output_begin is a multiple of the stick.
-// The staging buffer is split in two halves: one is filled while the other's writes drain.
+// out[n] comes from split index (left_pad + n) / 2 of the even or odd frame by the parity of
+// left_pad + n; output_begin is stick aligned. One staging half fills while the other drains.
 template <uint32_t BatchSticks, typename DstAccessor>
 ALWI void write_interleaved(const DstAccessor &dst, const uint32_t output_page,
                             const uint32_t cb_interleave, const uint32_t left_pad,
@@ -244,7 +255,7 @@ void kernel_main() {
                  words[kOutBegin], words[kOutLength]);
       write_band(output1, output_page, frames_addr + words[kFinalOddDatum] * sizeof(float),
                  words[kOutBegin], words[kOutLength]);
-      // The frames may be refilled once the writes have read them; acks are awaited at the end.
+      // Frames may be refilled once the writes have left L1; acks are awaited at the end.
       noc_async_writes_flushed();
     }
     done_buffer.pop_front(1);

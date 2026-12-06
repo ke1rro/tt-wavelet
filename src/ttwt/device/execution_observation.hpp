@@ -3,7 +3,7 @@
 #include <cstdint>
 
 namespace ttwt::detail {
-// Passive benchmark observation of the existing planner's choice; no policy override.
+// Core and program counts of the last workload built on this thread; read by benchmarks.
 struct ExecutionObservation {
   uint32_t cores = 0;
   uint32_t programs = 0;

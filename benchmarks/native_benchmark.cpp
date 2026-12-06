@@ -46,10 +46,8 @@ void emit(const Json &value) { std::cout << "TTWT_BENCH " << value.dump() << std
 
 Tensor upload(const std::vector<float> &values, uint32_t h, uint32_t w, bool one_d, Mesh *mesh,
               bool stick = false) {
-  // Benchmark-only experiment (TTWT_BENCH_STICK_INPUT): pass 1D signals in the library's
-  // stick-native [S, 32] layout (one 128-byte page per stick, interleaved over all DRAM banks)
-  // instead of [W] (a single DRAM page). Zero-pads to a whole stick. Inverse coefficients only:
-  // the forward API accepts [W] / [B,1,1,W] signals.
+  // stick: upload 1D data as zero-padded [S, 32] sticks (one 128 B page each) instead of a
+  // single-page [W]. Inverse coefficients only: the forward API accepts [W] / [B,1,1,W] signals.
   if (one_d && stick) {
     const uint32_t sticks = (w + 31) / 32;
     std::vector<float> padded(values);
@@ -161,8 +159,7 @@ int main(int argc, char **argv) {
     if (config_path.empty() || manifest_path.empty()) {
       throw std::invalid_argument("--config and generated --manifest are required");
     }
-    // Benchmark-only: JIT-compile kernels from an alternative resource tree (kernel experiments
-    // without touching the source tree). Recorded in the hardware event as resource_root.
+    // JIT-compile kernels from another resource tree; reported as resource_root.
     if (const char *root = std::getenv("TTWT_RESOURCE_ROOT")) {
       ttwt::detail::runtime_resources::set_root(root);
     }
@@ -192,7 +189,7 @@ int main(int argc, char **argv) {
         (dispatch != "normal_fast_dispatch" && dispatch != "mesh_trace_replay")) {
       throw std::invalid_argument("Invalid measurement mode");
     }
-    // A batch would put N programs into one profiler read; it is defined for wall mode only.
+    // Wall mode only: a batch would put N programs into one profiler read.
     if (batch < 0 || (batch > 0 && timing != "wall")) {
       throw std::invalid_argument("--batch requires a non-negative count and wall timing");
     }
@@ -211,7 +208,7 @@ int main(int argc, char **argv) {
     if (timing == "device_profile" && !std::getenv("TT_METAL_DEVICE_PROFILER")) {
       throw std::invalid_argument("Device mode requires TT_METAL_DEVICE_PROFILER=1");
     }
-    // Production API: one CQ, default architecture-supported dispatch-core placement.
+    // One CQ and the default dispatch-core placement, as in production.
     mesh = Mesh::create_unit_mesh(device_id, DEFAULT_L1_SMALL_SIZE, trace_bytes, 1);
     mesh->enable_program_cache();
     const auto architecture = mesh->arch();
@@ -291,7 +288,7 @@ int main(int argc, char **argv) {
                        coeff, coeff, one_d, mesh.get(), std::getenv("TTWT_BENCH_STICK_INPUT") != nullptr));
           }
         }
-        // All H2D, layout conversion, and initial device output allocation are outside timings.
+        // Upload, layout conversion and output allocation stay outside all timings.
         const auto invoke = [&] {
           if (one_d && forward) {
             const auto preallocated = outputs.empty()
@@ -339,8 +336,7 @@ int main(int argc, char **argv) {
             tt::tt_metal::distributed::Finish(queue);
           }
         }
-        // Adaptive batch length (outside all timings): ~50 ms of back-to-back work, capped by
-        // --batch and at least 2, from one synchronized calibration invocation after warmup.
+        // Untimed calibration: size the batch to ~50 ms of work, clamped to [2, --batch].
         int batch_size = batch;
         if (batch > 0) {
           tt::tt_metal::distributed::Finish(queue);
@@ -399,8 +395,8 @@ int main(int argc, char **argv) {
             throw std::runtime_error(
                 "Measured execution unexpectedly created a program-cache entry");
           }
-          // Same boundaries in both modes: completed invocation (enqueue through Finish). In
-          // device_profile mode this is the very invocation whose profiler interval is read below.
+          // Both modes time one completed invocation (enqueue through Finish); device_profile
+          // mode reads this invocation's profiler interval below.
           record["host_wall_ns"] = std::chrono::duration<double, std::nano>(end - start).count();
           if (timing == "wall") {
             record["profiling_method"] = "none";
@@ -427,7 +423,7 @@ int main(int argc, char **argv) {
               }
             }
           } else {
-            // Device read/postprocessing is outside the wall region; no host-time substitution.
+            // Profiler readback is outside the wall region; host time never stands in for it.
             tt::tt_metal::ReadMeshDeviceProfilerResults(*mesh);
             const auto programs = tt::tt_metal::experimental::GetLatestProgramsPerfData();
             size_t count = 0;
@@ -469,8 +465,8 @@ int main(int argc, char **argv) {
         }
         Json verified = Json::array();
         if (!verify_dir.empty()) {
-          // Outside all timings. Poison every output buffer (including padding) with NaN so the
-          // readback can only contain values written by this final invocation / trace replay.
+          // Untimed: poison outputs (padding included) with NaN so the readback only holds values
+          // written by this final invocation.
           tt::tt_metal::distributed::Finish(queue);
           for (auto &tensor : outputs) {
             auto *buffer = tensor.buffer();
