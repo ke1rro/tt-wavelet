@@ -174,9 +174,37 @@ inline void _horizontal_stencil_plus_base_aligned(const uint32_t h_packed[K],
   TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
 }
 
-// Aligned-tap stencil (Blackhole, K <= 3): tap j is unpacked pre-shifted into DEST tile 1 + j,
-// lane-aligned with base tile 0, so each 32-lane group is "base + sum_j h_j * tap_j". The 2-group
-// body is recorded into REPLAY and run 16 times; ADDR_MOD_6 advances DEST by one group pair.
+// Aligned-tap stencil (K <= 3): tap j is unpacked pre-shifted into DEST tile 1 + j, lane-aligned
+// with base tile 0, so each 32-lane group is "base + sum_j h_j * tap_j". The 2-group body is
+// recorded into REPLAY and run 16 times; ADDR_MOD_6 advances DEST by one group pair, ADDR_MOD_7
+// holds it.
+//
+// SFPLOAD / SFPLOADMACRO / SFPSTORE encode AddrMod in 3 bits on Blackhole but in 2 bits on
+// Wormhole, where ADDR_MOD_4..7 are reached through ADDR_MOD_SET_Base, as in the Wormhole LLK's
+// _llk_math_eltwise_sfpu_start_ / _done_. Passing ADDR_MOD_6 / 7 unchanged on Wormhole would select
+// ADDR_MOD_2 / 3 (the datacopy's) and spill bit 2 into Mod0.
+#if defined(ARCH_WORMHOLE)
+constexpr uint32_t kLmAddrModNext = ADDR_MOD_6 - 4; // with ADDR_MOD_SET_Base = 1
+constexpr uint32_t kLmAddrModHold = ADDR_MOD_7 - 4;
+#elif defined(ARCH_BLACKHOLE)
+constexpr uint32_t kLmAddrModNext = ADDR_MOD_6;
+constexpr uint32_t kLmAddrModHold = ADDR_MOD_7;
+#else
+#error "Unsupported Tensix architecture for the aligned-tap stencil"
+#endif
+
+inline void _lm_addr_mod_base_begin_() {
+#if defined(ARCH_WORMHOLE)
+  math::set_addr_mod_base();
+#endif
+}
+
+inline void _lm_addr_mod_base_end_() {
+#if defined(ARCH_WORMHOLE)
+  math::clear_addr_mod_base();
+#endif
+}
+
 inline void _aligned_taps_init() {
   _init_sfpu_config_reg();
   addr_mod_t{.dest = {.incr = 0}}.set(ADDR_MOD_7);
@@ -246,29 +274,29 @@ template <uint8_t K> inline void _lm_taps_body() {
   if constexpr (K <= 2) {
     // slot: 0 LD L2 | 1 LD L6 | 2 LM t0a (MAD 3) | 3 LM t0b (MAD 4)
     // K=1: stores at 5 and 6. K=2: 4 LM t1a (MAD 5, store 7) | 5 LM t1b (MAD 6, store 8).
-    TTI_SFPLOAD(p_sfpu::LREG2, fp32, ADDR_MOD_7, 0);
-    TTI_SFPLOAD(p_sfpu::LREG6, fp32, ADDR_MOD_7, 2);
+    TTI_SFPLOAD(p_sfpu::LREG2, fp32, kLmAddrModHold, 0);
+    TTI_SFPLOAD(p_sfpu::LREG6, fp32, kLmAddrModHold, 2);
     if constexpr (K == 1) {
-      TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 64);
-      TTI_SFPLOADMACRO((1 << 2) | 0, fp32, ADDR_MOD_6, 66 | 1);
+      TTI_SFPLOADMACRO((0 << 2) | 0, fp32, kLmAddrModHold, 64);
+      TTI_SFPLOADMACRO((1 << 2) | 0, fp32, kLmAddrModNext, 66 | 1);
     } else {
-      TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 64);
-      TTI_SFPLOADMACRO((1 << 2) | 0, fp32, ADDR_MOD_7, 66 | 1);
-      TTI_SFPLOADMACRO((2 << 2) | 1, fp32, ADDR_MOD_7, 128);
-      TTI_SFPLOADMACRO((3 << 2) | 1, fp32, ADDR_MOD_6, 130 | 1);
+      TTI_SFPLOADMACRO((0 << 2) | 0, fp32, kLmAddrModHold, 64);
+      TTI_SFPLOADMACRO((1 << 2) | 0, fp32, kLmAddrModHold, 66 | 1);
+      TTI_SFPLOADMACRO((2 << 2) | 1, fp32, kLmAddrModHold, 128);
+      TTI_SFPLOADMACRO((3 << 2) | 1, fp32, kLmAddrModNext, 130 | 1);
     }
   } else {
     // Per group: 0 LD L3 | 1 LM t0 (MAD 2) | 2 LM t1 (MAD 4) | 3 NOP | 4 LM t2 (MAD 6, store 8).
-    TTI_SFPLOAD(p_sfpu::LREG3, fp32, ADDR_MOD_7, 0);
-    TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 64);
-    TTI_SFPLOADMACRO((1 << 2) | 1, fp32, ADDR_MOD_7, 128);
+    TTI_SFPLOAD(p_sfpu::LREG3, fp32, kLmAddrModHold, 0);
+    TTI_SFPLOADMACRO((0 << 2) | 0, fp32, kLmAddrModHold, 64);
+    TTI_SFPLOADMACRO((1 << 2) | 1, fp32, kLmAddrModHold, 128);
     TTI_SFPNOP;
-    TTI_SFPLOADMACRO((2 << 2) | 2, fp32, ADDR_MOD_7, 192);
-    TTI_SFPLOAD(p_sfpu::LREG3, fp32, ADDR_MOD_7, 2);
-    TTI_SFPLOADMACRO((0 << 2) | 0, fp32, ADDR_MOD_7, 66);
-    TTI_SFPLOADMACRO((1 << 2) | 1, fp32, ADDR_MOD_7, 130);
+    TTI_SFPLOADMACRO((2 << 2) | 2, fp32, kLmAddrModHold, 192);
+    TTI_SFPLOAD(p_sfpu::LREG3, fp32, kLmAddrModHold, 2);
+    TTI_SFPLOADMACRO((0 << 2) | 0, fp32, kLmAddrModHold, 66);
+    TTI_SFPLOADMACRO((1 << 2) | 1, fp32, kLmAddrModHold, 130);
     TTI_SFPNOP;
-    TTI_SFPLOADMACRO((2 << 2) | 2, fp32, ADDR_MOD_6, 194);
+    TTI_SFPLOADMACRO((2 << 2) | 2, fp32, kLmAddrModNext, 194);
   }
 }
 
@@ -276,6 +304,7 @@ template <uint8_t K> inline void _lm_taps(const uint32_t h_packed[K]) {
   static_assert(K >= 1 && K <= 3, "aligned-tap stencil supports 1..3 taps");
   constexpr uint32_t kBodyLength = K == 1 ? 4 : (K == 2 ? 6 : 10);
   math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+  _lm_addr_mod_base_begin_();
   TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
   if constexpr (K <= 2) {
     TT_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_UPPER, h_packed[0] >> 16);
@@ -304,6 +333,7 @@ template <uint8_t K> inline void _lm_taps(const uint32_t h_packed[K]) {
   TTI_SFPNOP;
   math::clear_dst_reg_addr();
   TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+  _lm_addr_mod_base_end_();
 }
 
 } // namespace sfpu

@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Lifting compute (Blackhole). Both split streams live in one raw CB of 16 B pages ("frames") in
-// absolute stream coordinates. Each route updates its base frame in place per 1024-element block:
-// the unpacker reads tiles from L1 at any datum offset (page index + ADC X start), the SFPU applies
-// the stencil, the packer writes the block back. Token CBs (no data): reader -ready-> UNPACK
-// (chunk loaded), PACK -route-> UNPACK (route packed), PACK -done-> writer (chunk complete).
+// Lifting compute (Wormhole and Blackhole). Both split streams live in one raw CB of 16 B pages
+// ("frames") in absolute stream coordinates. Each route updates its base frame in place per
+// 1024-element block: the unpacker reads tiles from L1 at any datum offset (page index + ADC X
+// start), the SFPU applies the stencil, the packer writes the block back. Token CBs (no data):
+// reader -ready-> UNPACK (chunk loaded), PACK -route-> UNPACK (route packed), PACK -done-> writer
+// (chunk complete).
 
 #if defined(LWT_SCHEME_HEADER) && defined(LWT_SCHEME_TYPE)
 #define WAVELET_1D_ACTIVE_SCHEME_HEADER LWT_SCHEME_HEADER
@@ -198,7 +199,9 @@ __attribute__((noinline)) void route_end(const FrameTokens &tokens, const bool l
 //   UNPACK --kSemUnpacked-->  MATH    (every tile of the block is in DEST)
 // Each DEST half has one owner at a time (Dst.md); a block's K + 1 <= 4 tiles never cross a half.
 // Blackhole: a ZEROACC in the same cycle as an unpack write drops its DstRowValid update, so PACK
-// releases halves without ZEROACC and MATH re-validates only a route's first block.
+// releases halves without ZEROACC and MATH re-validates only a route's first block with ZEROACC
+// Revert. Wormhole keeps the write's update in that case and leaves Revert undefined, so it skips
+// that step (tt-isa-documentation WormholeB0 ZEROACC.md).
 // The LLK uses FPU_SFPU / UNPACK_MATH_DONE only in experimental ops, so they are free here.
 constexpr uint32_t kSemHalfFree = ckernel::semaphore::FPU_SFPU;
 constexpr uint32_t kSemUnpacked = ckernel::semaphore::UNPACK_MATH_DONE;
@@ -291,6 +294,16 @@ run_tap_blocks(const uint32_t cb_frames, const std::array<uint32_t, K> &h_coeffs
   cfg_reg_rmw_tensix<THCON_SEC0_REG5_Dest_cntx0_address_RMW>(4 * 16);
   cfg_reg_rmw_tensix<THCON_SEC0_REG5_Dest_cntx1_address_RMW>(4 * 16);
   TTI_SETC16(SRCA_SET_Base_ADDR32, 0x4);
+#if defined(ARCH_WORMHOLE)
+  // Leave unpacker 0 as the Wormhole LLK's unpack_to_dest_tile_done does (TEN-3868): one UNPACR to
+  // SrcA after the last UNPACR to DEST, so that a later SrcA hand-off by UNPACR_NOP / SETDVALID, in
+  // this kernel or the next one on this core, is defined (tt-isa-documentation WormholeB0
+  // SrcASrcB.md, "giving SrcA to the Matrix Unit after an UNPACR to Dst").
+  TTI_SETADCXX(p_setadc::UNP_A, FACE_C_DIM - 1, 0x0);
+  TT_UNPACR(SrcA, 0, 0, unp_cfg_context, 0, 1 /* OvrdThreadId */, 0 /* Dvalid */,
+            p_unpacr::RAREFYB_DISABLE, 1, 0, 0, 0, 1);
+  TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+#endif
 #elif defined(TRISC_MATH)
   ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, ckernel::dest_offset_id);
   for (uint32_t block = 0; block < block_count; ++block) {
@@ -298,6 +311,7 @@ run_tap_blocks(const uint32_t cb_frames, const std::array<uint32_t, K> &h_coeffs
     TTI_SEMWAIT(p_stall::STALL_SYNC, ckernel::semaphore::t6_sem(kSemUnpacked),
                 p_stall::STALL_ON_ZERO);
     TTI_SEMGET(ckernel::semaphore::t6_sem(kSemUnpacked));
+#if defined(ARCH_BLACKHOLE)
     if (block == 0) {
       // ZEROACC Revert: a preceding standard route's release ZEROACC can race the first unpack.
 #pragma GCC unroll 0
@@ -305,6 +319,7 @@ run_tap_blocks(const uint32_t cb_frames, const std::array<uint32_t, K> &h_coeffs
         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
       }
     }
+#endif
     lm_taps_tile<K>(h_coeffs);
     if constexpr (PostScalePacked != 0) {
       scale_tile(kOut, PostScalePacked);
@@ -364,6 +379,11 @@ run_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t, K> 
     tile_regs_acquire();
     UNPACK(TT_SETADCXX(p_setadc::UNP_A, source_x + 255U, source_x));
     copy_tile(cb_frames, source_page, kDstSourceA);
+#if defined(ARCH_WORMHOLE)
+    // Wormhole's copy_tile ends with the LLK's TEN-3868 dummy unpack (unpack_to_dest_tile_done),
+    // which resets the X range to [0, 255]: restore source B's shifted window.
+    UNPACK(TT_SETADCXX(p_setadc::UNP_A, source_x + 255U, source_x));
+#endif
     copy_tile(cb_frames, source_page + kSourceBPageOffset, kDstSourceB);
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, 255, 0));
     copy_tile(cb_frames, base_page, kDstBase);
