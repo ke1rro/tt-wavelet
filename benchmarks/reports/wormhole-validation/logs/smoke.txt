@@ -1,0 +1,72 @@
+2026-12-09 18:00:29.937 | error    |    BuildKernels | trisc1 compile failure -- cmd: /home/user/tt-wavelet/third_party/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-wh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/home/user/tt-wavelet/third_party/tt-metal/ -I/home/user/tt-wavelet/third_party/tt-metal/ttnn -I/home/user/tt-wavelet/third_party/tt-metal/ttnn/cpp -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/inc -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/common -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tools/include -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hostdevcommon/api -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/api/ -I/home/user/tt-wavelet/third_party/tt-metal/runtime/sfpi/include -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/llk_io -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/inc/internal/tt-1xx/wormhole -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/inc/internal/tt-1xx/wormhole/wormhole_b0_defines -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/inc/internal/tt-1xx/wormhole/noc -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/llk_api -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu -I/home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute -I/home/user/tt-wavelet/build-wh/python/ttwt/resources -include /home/user/.cache/tt-metal-cache/16491432763492708032/pch/f654e64b25fdc657/pch.h -DIS_NOT_POW2_NUM_DRAM_BANKS=1 -DLOG_BASE_2_OF_NUM_L1_BANKS=6 -DNUM_DRAM_BANKS=12 -DNUM_L1_BANKS=64 -DPCIE_NOC_X=0 -DPCIE_NOC_Y=3 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DROUTING_FW_ENABLED -DPROCESSOR_INDEX=3 -DUCK_CHLKC_MATH -DCOMPILE_FOR_TRISC=1 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_WORMHOLE -DDISPATCH_MESSAGE_ADDR=4290183304 -DKERNEL_BUILD -DFULL_KERNEL_NAME="lwt_compute/14859222502220250570/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2,3 -c -o /home/user/.cache/tt-metal-cache/16491432763492708032/kernels/lwt_compute/14859222502220250570/trisc1/trisck.6979475084495407975_57972.o /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /home/user/.cache/tt-metal-cache/16491432763492708032/kernels/lwt_compute/14859222502220250570/trisc1/trisck.6979475084495407975_57972.d (build.cpp:142)
+2026-12-09 18:00:29.937 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from ../chlkc_math.cpp:4,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common/chlkc_list.h:16,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:13:
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp:305:61: error: macro 'TT_ZEROACC' passed 5 arguments, but takes just 3
+  305 |         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      |                                                             ^
+In file included from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_common_ops.h:7,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel.h:11,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common/chlkc_list.h:8:
+/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_ops.h:961:9: note: macro 'TT_ZEROACC' defined here
+  961 | #define TT_ZEROACC(clear_mode, AddrMode, dst)       ckernel::instrn_buffer[0] = TT_OP_ZEROACC(clear_mode, AddrMode, dst)
+      |         ^~~~~~~~~~
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp: In function 'void ttwt::operations::wavelet::kernels::run_tap_blocks(uint32_t, const std::array<long unsigned int, K>&, uint32_t (&)[3], const uint32_t (&)[3], uint32_t, uint32_t)':
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp:305:9: error: 'TT_ZEROACC' was not declared in this scope [-Wtemplate-body]
+  305 |         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      |         ^~~~~~~~~~
+ (assert.hpp:104)
+2026-12-09 18:00:30.334 | critical |          Always | TT_THROW: Failed to generate binaries for lwt_compute TT_THROW @ /home/user/tt-wavelet/third_party/tt-metal/tt_metal/jit_build/build.cpp:149: tt::exception
+info:
+trisc1 build failed. Log: In file included from ../chlkc_math.cpp:4,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common/chlkc_list.h:16,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:13:
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp:305:61: error: macro 'TT_ZEROACC' passed 5 arguments, but takes just 3
+  305 |         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      |                                                             ^
+In file included from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_common_ops.h:7,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel.h:11,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common/chlkc_list.h:8:
+/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_ops.h:961:9: note: macro 'TT_ZEROACC' defined here
+  961 | #define TT_ZEROACC(clear_mode, AddrMode, dst)       ckernel::instrn_buffer[0] = TT_OP_ZEROACC(clear_mode, AddrMode, dst)
+      |         ^~~~~~~~~~
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp: In function 'void ttwt::operations::wavelet::kernels::run_tap_blocks(uint32_t, const std::array<long unsigned int, K>&, uint32_t (&)[3], const uint32_t (&)[3], uint32_t, uint32_t)':
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp:305:9: error: 'TT_ZEROACC' was not declared in this scope [-Wtemplate-body]
+  305 |         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      |         ^~~~~~~~~~
+
+backtrace:
+ (assert.hpp:104)
+grid 8-8
+Traceback (most recent call last):
+  File "scratch/smoke.py", line 6, in <module>
+    a, d = ttwt.dwt(ttnn.from_torch(torch.from_numpy(x), dtype=ttnn.float32,
+RuntimeError: TT_THROW @ /home/user/tt-wavelet/third_party/tt-metal/tt_metal/impl/program/program.cpp:340: tt::exception
+info:
+Failed to generate binaries for lwt_compute TT_THROW @ /home/user/tt-wavelet/third_party/tt-metal/tt_metal/jit_build/build.cpp:149: tt::exception
+info:
+trisc1 build failed. Log: In file included from ../chlkc_math.cpp:4,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common/chlkc_list.h:16,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:13:
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp:305:61: error: macro 'TT_ZEROACC' passed 5 arguments, but takes just 3
+  305 |         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      |                                                             ^
+In file included from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_common_ops.h:7,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel.h:11,
+                 from /home/user/tt-wavelet/third_party/tt-metal/tt_metal/hw/ckernels/wormhole_b0/metal/common/chlkc_list.h:8:
+/home/user/tt-wavelet/third_party/tt-metal/tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_ops.h:961:9: note: macro 'TT_ZEROACC' defined here
+  961 | #define TT_ZEROACC(clear_mode, AddrMode, dst)       ckernel::instrn_buffer[0] = TT_OP_ZEROACC(clear_mode, AddrMode, dst)
+      |         ^~~~~~~~~~
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp: In function 'void ttwt::operations::wavelet::kernels::run_tap_blocks(uint32_t, const std::array<long unsigned int, K>&, uint32_t (&)[3], const uint32_t (&)[3], uint32_t, uint32_t)':
+/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/device/kernels/compute/lwt_compute.cpp:305:9: error: 'TT_ZEROACC' was not declared in this scope [-Wtemplate-body]
+  305 |         TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, face);
+      |         ^~~~~~~~~~
+
+backtrace:
+
+backtrace:
+
+
+real	0m3.626s
+user	0m5.016s
+sys	0m8.109s
