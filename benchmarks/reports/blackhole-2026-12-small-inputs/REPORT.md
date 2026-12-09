@@ -11,7 +11,7 @@
 | Small-input speedup of this work (pipelined, vs refactor baseline) | 1D forward 1.36×, 1D inverse 1.21×, 2D forward 1.08×, 2D inverse 1.17×. Up to 3.24× (1D coif17 inverse at 131072) and 1.66× (2D coif17 inverse at 333²) |
 | Large-input regression gate (December report workloads) | Geomean 1.00× vs `perf/blackhole` and vs the refactor baseline on all four operations; 24/24 verify |
 | Outputs | Byte-identical to the refactor baseline and to `perf/blackhole` on all 216 small and 24 large campaign cases. The changes only alter scheduling |
-| Correctness vs PyWavelets | 1454/1470 sweep cases pass, and 62/62 pytest. The 16 failures are a pre-existing FP32 precision limit (coif17 with `smooth` / `antireflect`), with identical errors on `perf/blackhole` and `main` |
+| Correctness vs PyWavelets | 1454/1470 sweep cases pass. `test_wavelet.py` 62/62; the whole `tests/python` suite 94 passed, 4 failed, and all 4 also fail before this work. One of them is a flat-path precision regression vs `main`: 2D `smooth` for 14 long schemes (see [Correctness](#correctness)). The 16 sweep failures (coif17 `smooth` / `antireflect`) have identical errors on `perf/blackhole` |
 | Wormhole | **Unverified** (no hardware). The refactor deleted the legacy path that `perf/blackhole` used on Wormhole, so this is a real risk |
 
 The two policy changes replace fixed work-splitting constants with workload-dependent ones:
@@ -134,6 +134,7 @@ Findings, 2D:
 | Check | Refactor baseline | Candidate |
 |---|---|---|
 | `tests/python/test_wavelet.py` | 57 passed, 2 failed (L1 2D) | 62 passed (59 + 3 new) |
+| Whole `tests/python` suite, including the slow all-schemes test (dev build) | — | 94 passed, 4 failed, 3 skipped. Two failures check an installed wheel and cannot pass on a dev build. One expects 115 resource headers where the build has 116 (off by one since 8716319; `perf/blackhole` is off by one too). One is `test_all_discrete_schemes_forward_inverse_precision_2d[smooth]`, below. None comes from this work: the source changes do not touch resources or numerics |
 | PyWavelets FP64 sweep ([tools/sweep_correctness.py](tools/sweep_correctness.py)): 1470 cases | 1446 pass, 16 fail, 8 error | 1454 pass, 16 fail, 0 error |
 | Campaign `--verify`, small slice (216 cases) | 216/216 | 216/216 (`main` and `perf/blackhole` also 216/216) |
 | Campaign `--verify`, large slice (24 cases) | 24/24 | 24/24 (`perf/blackhole` 24/24) |
@@ -162,7 +163,9 @@ Tolerances were not changed:
 | `main`, 1D | Identical errors |
 | `main`, 2D | 9–33× larger errors, and it also fails one 2D inverse case that the flat path passes |
 
-The extrapolating modes feed large boundary values into coif17's 53-step lifting factorization, and FP32 rounding then grows past the tolerance. This is a property of FP32 lifting for that wavelet, not of the refactor. See [precision table](tables/precision-coif17.md).
+The extrapolating modes feed large boundary values into coif17's 53-step lifting factorization, and FP32 rounding then grows past the tolerance.
+
+**The flat path is less accurate than `main` in one case, though.** The all-schemes pytest (106 schemes × 8 modes, 1D 257 samples and 2D 33×35, smooth ramp inputs) fails on 2D `smooth`. 14 long schemes (coif10–17, db29–31, db34, db36, db37) are over the allowance on the forward LH band, at 1.04–12× the allowance and 3.3–49× `main`'s error. `perf/blackhole` fails identically and `main` passes. So the flat-frame 2D forward computes `smooth` boundaries less accurately than the legacy path for long filters. The random-signal sweep above happens to show the opposite ordering for coif17. A broader sweep (all 106 schemes × 8 modes at 1D 257–1,000,003 and 2D 33×35–515×517, `--suite schemes`) fails exactly these 14 schemes in `smooth` (61 cases) plus `dmey` everywhere (its factorization is approximate, and the pytest suite excludes it). All other scheme and mode combinations pass ([Wormhole handoff baseline](../wormhole-validation/HANDOFF.md#blackhole-baseline-p150b-74a3424)). See [precision table](tables/precision-coif17.md).
 
 ## Small-input results
 
@@ -253,7 +256,7 @@ The remaining flat kernels have `ARCH_WORMHOLE` branches only in the SFPI stenci
 - **Per-route floor (root cause 1):** the biggest remaining small-input lever. Each route runs a full unpack → SFPU → pack → L1 dependency chain. Fusing consecutive routes in DEST, or overlapping one route's pack with the next route's unpack where the windows do not alias, would lower the floor for every size. This is a kernel change and was out of scope.
 - **Forward 1D reader:** the per-chunk cost is about 10 µs at 1M (estimated from the chunk-count sweep), consistent with serialized round trips to the input's single DRAM bank. Double-buffering the bulk pieces, and widening the bulk read to the union of the even/odd ranges, would let the forward use more chunks per core again.
 - **Batched 2D:** the rows rule uses the per-image height. Batched-image timing under the new rule was not benchmarked; correctness is covered (sweep, pytest).
-- **Precision:** coif17 with `smooth` / `antireflect` exceeds FP32 tolerance on every branch. Possible fixes are a compensated (Kahan-style) predict/update for long schemes, or documenting the limit.
+- **Precision:** the 2D forward `smooth` boundary for 14 long schemes is 3.3–49× less accurate than `main` and fails the all-schemes pytest. This is inherited from `perf/blackhole`. Next steps: find where the legacy path differs (for example, where the y extension of the row-pass output is formed), then fix or document it. coif17 `smooth` / `antireflect` on random signals exceeds FP32 tolerance on every branch, `main` included.
 
 ## Reproduction
 
