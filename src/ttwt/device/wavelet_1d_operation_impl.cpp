@@ -216,8 +216,13 @@ constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 
 // More chunks shorten pipeline fill/drain but add halo and per-chunk sync. The inverse, whose
 // interleaving writer is the slowest stage, also limits chunks to ~8K samples each.
+//
+// Every chunk also pays fixed costs: each route's unpack/SFPU/pack setup (~0.5 us on Blackhole,
+// independent of the data) and the reader's per-chunk DRAM round trips. A chunk therefore needs a
+// minimum length before splitting pays: measured on p150b, ~12K samples for the forward (bound by
+// the reader) and ~64 * (routes + 8) for the inverse. Shorter work runs as fewer, longer chunks.
 [[nodiscard]] uint32_t chunks_per_core(const uint32_t sets, const bool inverse,
-                                       const size_t samples_per_core) {
+                                       const size_t samples_per_core, const size_t routes) {
   if (sets < 2) {
     return 1;
   }
@@ -227,7 +232,9 @@ constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
                               ? static_cast<uint32_t>(std::max<size_t>(
                                     kMinChunks, tt::div_up(samples_per_core, kInverseChunkSamples)))
                               : kMinChunks;
-  return policy;
+  const size_t min_chunk_samples = inverse ? 64U * (routes + 8U) : 12288U;
+  return static_cast<uint32_t>(
+      std::clamp<size_t>(tt::div_up(samples_per_core, min_chunk_samples), 1, policy));
 }
 
 [[nodiscard]] uint64_t frames_budget(const uint32_t available_l1_bytes) {
@@ -424,12 +431,13 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
       mesh_device, "LWT requires at least one hardware worker core");
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{input_shape.batch_count})));
+  constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
   const FramePlan plan = make_forward_frame_plan(
       full_plan, Scheme::delay_even, Scheme::delay_odd,
       sample_cores * chunks_per_core(frame_sets(), false,
-                                     tt::div_up(size_t{input_shape.length}, sample_cores)),
+                                     tt::div_up(size_t{input_shape.length}, sample_cores),
+                                     expected_route_count),
       sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
-  constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
   TT_FATAL(plan.routes.size() == expected_route_count,
            "DWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
            expected_route_count);
@@ -503,13 +511,14 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
       mesh_device, "LWT requires at least one hardware worker core");
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{coefficient_shape.batch_count})));
+  constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
   const FramePlan plan = make_inverse_frame_plan(
       full_plan, Scheme::delay_even, Scheme::delay_odd,
       sample_cores *
           chunks_per_core(frame_sets(), true,
-                          tt::div_up(size_t{operation_attributes.original_length}, sample_cores)),
+                          tt::div_up(size_t{operation_attributes.original_length}, sample_cores),
+                          expected_route_count),
       sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
-  constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
   TT_FATAL(plan.routes.size() == expected_route_count,
            "IDWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
            expected_route_count);
