@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Correctness sweep for ttwt against PyWavelets (FP64 reference).
 
-Runs the same case list on any build (main, perf/blackhole, refactor/flat-only) so results can be
-diffed. One JSON line per case: status pass | fail | error, worst normalised error, message.
+Runs the same case list on any build or architecture so results can be diffed (diff_sweep.py).
+One JSON line per case: status pass | fail | error | skip | hang, worst normalised error (null when
+non-finite or mismatched), message. Exits 1 when any case fails, errors or hangs.
+
+Suites: all (default; shapes, lengths, batching, L1, eight modes for three schemes), 1d, 2d, and
+schemes (every PyWavelets discrete scheme x eight modes, 1D and 2D, sizes that reach multi-core and
+multi-chunk plans). --resume appends to --out, skipping recorded cases; a case that was running when
+the previous process died (device hang, timeout) is recorded as hang and skipped.
 
 Error metric (same rule as the benchmark harness): max |tt - ref| / max(1, max |ref|) per output,
 tolerance 1e-5 (1D) / 2e-5 (2D) plus 8 FP32 eps. Inverse cases feed PyWavelets FP64 coefficients
@@ -12,6 +18,8 @@ length).
 
 import argparse
 import json
+import math
+import os
 import sys
 import time
 import traceback
@@ -148,7 +156,29 @@ def case_2d(device, wavelet, mode, shape, direction, batch, l1=False):
     return got, want
 
 
+SCHEME_LENGTHS = (257, 65537, 1000003)
+SCHEME_SHAPES = ((33, 35), (130, 97), (515, 517))
+
+
+def scheme_cases():
+    for w in pywt.wavelist(kind="discrete"):
+        for m in MODES:
+            for n in SCHEME_LENGTHS:
+                for d in ("forward", "inverse"):
+                    yield ("1d", w, m, n, d, None)
+            for shape in SCHEME_SHAPES:
+                for d in ("forward", "inverse"):
+                    yield ("2d", w, m, shape, d, None)
+
+
+def case_key(dim, w, m, size, d, b):
+    return json.dumps([dim, w, m, list(size) if isinstance(size, tuple) else size, d, b])
+
+
 def cases(suite):
+    if suite == "schemes":
+        yield from scheme_cases()
+        return
     s1 = [
         1,
         2,
@@ -257,26 +287,48 @@ def cases(suite):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", default="all", choices=["all", "1d", "2d"])
+    parser.add_argument("--suite", default="all", choices=["all", "1d", "2d", "schemes"])
     parser.add_argument("--out", required=True)
     parser.add_argument("--label", default="")
     parser.add_argument("--wavelets", default="", help="comma list filter")
     parser.add_argument("--modes", default="", help="comma list filter")
     parser.add_argument("--dims", default="", help="comma list filter (1d,2d,2d-l1)")
+    parser.add_argument("--device-id", type=int, default=0)
+    parser.add_argument("--resume", action="store_true", help="append to --out, skip done cases")
     args = parser.parse_args()
     keep = {
         k: set(filter(None, getattr(args, k).split(","))) for k in ("wavelets", "modes", "dims")
     }
-    device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0])
+    done = set()
+    current = args.out + ".current"
+    if args.resume and os.path.exists(args.out):
+        with open(args.out) as previous:
+            for line in previous:
+                r = json.loads(line)
+                done.add(
+                    case_key(
+                        r["dim"], r["wavelet"], r["mode"], r["size"], r["direction"], r["batch"]
+                    )
+                )
+    hung = None
+    if args.resume and os.path.exists(current):
+        with open(current) as marker:
+            hung = marker.read().strip()
+    device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[args.device_id]
+    )
     device.enable_program_cache()
-    counts = {"pass": 0, "fail": 0, "error": 0, "skip": 0}
-    with open(args.out, "w") as out:
+    counts = {"pass": 0, "fail": 0, "error": 0, "skip": 0, "hang": 0}
+    with open(args.out, "a" if args.resume else "w") as out:
         for dim, w, m, size, d, b in cases(args.suite):
             if (
                 (keep["wavelets"] and w not in keep["wavelets"])
                 or (keep["modes"] and m not in keep["modes"])
                 or (keep["dims"] and dim not in keep["dims"])
             ):
+                continue
+            key = case_key(dim, w, m, size, d, b)
+            if key in done:
                 continue
             record = {
                 "label": args.label,
@@ -287,6 +339,14 @@ def main():
                 "direction": d,
                 "batch": b,
             }
+            if key == hung:
+                record.update(status="hang", message="process died while running this case")
+                counts["hang"] += 1
+                out.write(json.dumps(record) + "\n")
+                out.flush()
+                continue
+            with open(current, "w") as marker:
+                marker.write(key)
             start = time.time()
             try:
                 if dim == "1d":
@@ -300,7 +360,10 @@ def main():
                         worst, note = e, n
                 tol = TOL["1d" if dim == "1d" else "2d"]
                 record.update(
-                    status="pass" if worst <= tol else "fail", error=worst, tol=tol, message=note
+                    status="pass" if worst <= tol else "fail",
+                    error=worst if math.isfinite(worst) else None,
+                    tol=tol,
+                    message=note,
                 )
             except RefError as exc:
                 record.update(status="skip", message=f"reference: {exc}"[:300])
@@ -320,7 +383,10 @@ def main():
             out.write(json.dumps(record) + "\n")
             out.flush()
     ttnn.close_mesh_device(device)
+    if os.path.exists(current):
+        os.remove(current)
     print(json.dumps(counts))
+    return 1 if counts["fail"] or counts["error"] or counts["hang"] else 0
 
 
 if __name__ == "__main__":
