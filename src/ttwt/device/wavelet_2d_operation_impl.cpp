@@ -284,35 +284,65 @@ constexpr const char *kComputeKernel = "compute/lwt_compute.cpp";
 
 // Horizontal pass: rows per chunk divide 16 so a chunk stays in one face-row band. Prefer the
 // largest count that fits the set budget and still gives every core kMinChunks chunks.
+//
+// Each chunk pays a fixed per-route cost, so small images then stack more rows while that adds no
+// frame blocks. The forward stacks only until one chunk per core covers the image, since its
+// reader builds every row's x extension; the inverse stacks up to 8 rows, which also leaves fewer
+// cores to synchronize.
 template <typename MakeRows>
 [[nodiscard]] std::optional<AxisFramePlan>
 pick_rows_plan(MakeRows &&make_rows, const uint32_t height, const uint32_t cores,
-               const uint64_t budget) {
+               const uint64_t budget, const bool inverse) {
   constexpr uint32_t kMinChunks = 2;
+  constexpr uint32_t kMaxRows = 8; // more, smaller chunks pipeline better than 16-row ones
   const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * kMinChunks));
-  // At most 8 rows: more, smaller chunks pipeline better than 16-row ones.
+  std::optional<AxisFramePlan> picked;
   for (const uint32_t rows : {8U, 4U, 2U, 1U}) {
     if (rows > target && rows != 1U) {
       continue;
     }
     AxisFramePlan plan = make_rows(rows);
     if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
-      return plan;
+      picked = std::move(plan);
+      break;
     }
   }
-  return std::nullopt;
+  if (!picked) {
+    return std::nullopt;
+  }
+  uint32_t limit = kMaxRows;
+  if (!inverse) {
+    limit = 1;
+    while (limit < kMaxRows && tt::div_up(height, limit) > cores) {
+      limit *= 2;
+    }
+  }
+  for (uint32_t rows = picked->rows * 2; rows <= limit; rows *= 2) {
+    AxisFramePlan plan = make_rows(rows);
+    if (plan.block_count != picked->block_count ||
+        uint64_t{plan.total_datums} * sizeof(float) > budget) {
+      break;
+    }
+    picked = std::move(plan);
+  }
+  return picked;
 }
 
-// Vertical pass: y chunks per strip, enough for kMinUnits units per core.
+// Vertical pass: y chunks per strip, enough for kMinUnits units per core. The forward, where this
+// pass comes last, measured faster with a single wave of units once per-unit fixed costs dominate.
 template <typename MakeStrips>
 [[nodiscard]] std::optional<AxisFramePlan>
 pick_strip_plan(MakeStrips &&make_strips, const size_t out_len, const uint32_t strip_planes,
-                const uint32_t cores, const uint64_t budget, const size_t granule) {
+                const uint32_t cores, const uint64_t budget, const size_t granule,
+                const bool single_wave) {
   constexpr uint32_t kMinUnits = 2;
   const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, granule));
+  const size_t planes = std::max<uint32_t>(1, strip_planes);
   // At least two y chunks: whole-height units pipeline poorly.
-  size_t chunks = std::max<size_t>(
-      2, tt::div_up(size_t{cores} * kMinUnits, size_t{std::max<uint32_t>(1, strip_planes)}));
+  size_t chunks = std::max<size_t>(2, tt::div_up(size_t{cores} * kMinUnits, planes));
+  if (single_wave) {
+    chunks = std::min(chunks, std::max<size_t>(2, cores / planes));
+  }
   for (chunks = std::min(chunks, max_chunks);; ++chunks) {
     AxisFramePlan plan = make_strips(tt::div_up(out_len, chunks));
     if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
@@ -599,13 +629,13 @@ template <typename Scheme>
         return make_forward_axis_plan(x_plan, Scheme::delay_even, Scheme::delay_odd,
                                       x_plan.output_length, 1, r);
       },
-      H, cores, budget);
+      H, cores, budget, /*inverse=*/false);
   auto cols = pick_strip_plan(
       [&](const size_t len) {
         return make_forward_axis_plan(y_plan, Scheme::delay_even, Scheme::delay_odd, len,
                                       lwt_2d_config::kStrip, 1);
       },
-      y_plan.output_length, 2U * strips, cores, budget, 32);
+      y_plan.output_length, 2U * strips, cores, budget, 32, /*single_wave=*/true);
   TT_FATAL(rows && cols && rows->chunk_count == 1,
            "2D DWT input {}x{} does not fit the per-core L1 frame budget", H, W);
   constexpr size_t expected_routes = executable_step_count<Scheme>() - 1U;
@@ -706,12 +736,12 @@ build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2D
         return make_inverse_axis_plan(y_inv, Scheme::delay_even, Scheme::delay_odd, len,
                                       lwt_2d_config::kStrip, 1);
       },
-      H, 2U * strips, cores, budget, 64);
+      H, 2U * strips, cores, budget, 64, /*single_wave=*/false);
   auto rows = pick_rows_plan(
       [&](const uint32_t r) {
         return make_inverse_axis_plan(x_inv, Scheme::delay_even, Scheme::delay_odd, W, 1, r);
       },
-      H, cores, budget);
+      H, cores, budget, /*inverse=*/true);
   TT_FATAL(rows && cols && rows->chunk_count == 1,
            "2D IDWT output {}x{} does not fit the per-core L1 frame budget", H, W);
   constexpr size_t expected_routes = executable_step_count<InverseScheme>() - 2U;
