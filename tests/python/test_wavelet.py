@@ -535,6 +535,27 @@ def test_wavelet_1d_interleaved_l1_input_matches_dram_multichunk(
     assert mixed_reconstructed.memory_config() == ttnn.DRAM_MEMORY_CONFIG
 
 
+@pytest.mark.parametrize("wavelet", ["db1", "bior3.9", "coif17"])
+def test_lwt_ilwt_1d_long_signal_multiple_chunks_per_core(
+    device: ttnn.MeshDevice, wavelet: str
+) -> None:
+    # Short signals run one chunk per core; this length gives every core several chunks in both
+    # directions, so the double-buffered chunk pipeline is exercised on a single signal.
+    length = 3_000_001
+    positions = torch.arange(length, dtype=torch.float32)
+    signal = torch.sin(positions * 1.3e-3) + torch.cos(positions * 7.1e-5)
+    approximation_ref, detail_ref = pywt.dwt(signal.numpy(), wavelet, mode="symmetric")
+
+    approximation, detail = ttwt.dwt(
+        to_device_1d(device, signal), wavelet, boundary_mode="symmetric"
+    )
+    assert_fp32_close_1d(approximation, torch.from_numpy(approximation_ref))
+    assert_fp32_close_1d(detail, torch.from_numpy(detail_ref))
+
+    reconstructed = ttwt.idwt(approximation, detail, wavelet, length, boundary_mode="symmetric")
+    assert_fp32_close_1d(reconstructed, signal)
+
+
 @pytest.mark.parametrize(
     ("shape", "boundary_mode"),
     [((35, 37), mode) for mode in BOUNDARY_MODES]
