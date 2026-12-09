@@ -413,8 +413,11 @@ void kernel_main() {
   constexpr bool inverse = get_compile_time_arg_val(5) != 0;
   constexpr uint32_t sem_arrive_id = get_compile_time_arg_val(6);
   constexpr uint32_t sem_go_id = get_compile_time_arg_val(7);
-  constexpr auto input_args = TensorAccessorArgs<8>();
-  constexpr auto im_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+  constexpr auto in0_args = TensorAccessorArgs<8>();
+  constexpr auto in1_args = TensorAccessorArgs<in0_args.next_compile_time_args_offset()>();
+  constexpr auto in2_args = TensorAccessorArgs<in1_args.next_compile_time_args_offset()>();
+  constexpr auto in3_args = TensorAccessorArgs<in2_args.next_compile_time_args_offset()>();
+  constexpr auto im_args = TensorAccessorArgs<in3_args.next_compile_time_args_offset()>();
   constexpr uint32_t im_page_bytes =
       get_compile_time_arg_val(im_args.next_compile_time_args_offset());
   constexpr auto boundary = static_cast<BoundaryMode>(
@@ -428,13 +431,13 @@ void kernel_main() {
   const uint32_t set_bytes = get_arg_val<uint32_t>(cfg::kArgSetBytes);
 
   const auto in0 =
-      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
+      TensorAccessor(in0_args, get_arg_val<uint32_t>(cfg::kArgInput0), cfg::kTileBytes);
   const auto in1 =
-      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
+      TensorAccessor(in1_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 1), cfg::kTileBytes);
   const auto in2 =
-      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
+      TensorAccessor(in2_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 2), cfg::kTileBytes);
   const auto in3 =
-      TensorAccessor(input_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
+      TensorAccessor(in3_args, get_arg_val<uint32_t>(cfg::kArgInput0 + 3), cfg::kTileBytes);
   const auto im =
       TensorAccessor(im_args, get_arg_val<uint32_t>(cfg::kArgIntermediate), im_page_bytes);
 
@@ -466,10 +469,18 @@ void kernel_main() {
         const uint32_t ab = vword(yc, cfg::kInitBegin0);
         const uint32_t db = vword(yc, cfg::kInitBegin1);
         const uint32_t band_base = image * geom(cfg::kBandPages);
-        read_band_strip(p == 0 ? in0 : in1, frames + 4U * vword(yc, cfg::kInitDatum0), s, ab,
-                        vword(yc, cfg::kInitLength0), band_base);
-        read_band_strip(p == 0 ? in2 : in3, frames + 4U * vword(yc, cfg::kInitDatum1), s, db,
-                        vword(yc, cfg::kInitLength1), band_base);
+        const uint32_t a_dst = frames + 4U * vword(yc, cfg::kInitDatum0);
+        const uint32_t d_dst = frames + 4U * vword(yc, cfg::kInitDatum1);
+        const uint32_t al = vword(yc, cfg::kInitLength0);
+        const uint32_t dl = vword(yc, cfg::kInitLength1);
+        // Each band has its own accessor (L1 or DRAM), so the plane selects the call.
+        if (p == 0) {
+          read_band_strip(in0, a_dst, s, ab, al, band_base);
+          read_band_strip(in2, d_dst, s, db, dl, band_base);
+        } else {
+          read_band_strip(in1, a_dst, s, ab, al, band_base);
+          read_band_strip(in3, d_dst, s, db, dl, band_base);
+        }
         noc_async_read_barrier();
       } else {
         forward_rows<boundary>(in0, frames, staging, staging_bytes, item,

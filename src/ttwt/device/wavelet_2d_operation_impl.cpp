@@ -268,11 +268,18 @@ constexpr const char *kComputeKernel = "compute/lwt_compute.cpp";
   return std::min<uint64_t>(available_l1_bytes - fixed, kMaxFramesBytes) / kFrameSets;
 }
 
-[[nodiscard]] bool dram_interleaved(const ttnn::Tensor &tensor) {
+// Inputs may live in DRAM or L1 (the reader keeps one accessor per input); the writer and the
+// intermediate are DRAM-only.
+[[nodiscard]] bool tile_interleaved(const ttnn::Tensor &tensor) {
   const auto *buffer = tensor.buffer();
-  return buffer != nullptr && buffer->buffer_type() == tt::tt_metal::BufferType::DRAM &&
+  return buffer != nullptr &&
          tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
          tensor.layout() == ttnn::Layout::TILE && buffer->page_size() == kTileBytes;
+}
+
+[[nodiscard]] bool dram_interleaved(const ttnn::Tensor &tensor) {
+  return tile_interleaved(tensor) &&
+         tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM;
 }
 
 // Horizontal pass: rows per chunk divide 16 so a chunk stays in one face-row band. Prefer the
@@ -411,7 +418,10 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
                                           static_cast<uint32_t>(io.inverse),
                                           kSemArrive,
                                           kSemGo};
-  tt::tt_metal::TensorAccessorArgs(*io.inputs[0]).append_to(reader_compile);
+  // One accessor per input: the inverse bands may mix L1 and DRAM storage.
+  for (const auto *input : io.inputs) {
+    tt::tt_metal::TensorAccessorArgs(*input).append_to(reader_compile);
+  }
   tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(reader_compile);
   reader_compile.push_back(io.im_page_bytes);
   reader_compile.push_back(static_cast<uint32_t>(io.boundary_mode));
@@ -555,10 +565,10 @@ template <typename Scheme>
     const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   auto &mesh_device = *tensor_args.input.device();
   const Logical2DShape shape = logical_2d_shape(tensor_args.input, "2D DWT input");
-  TT_FATAL(dram_interleaved(tensor_args.input) && dram_interleaved(std::get<0>(outputs)) &&
+  TT_FATAL(tile_interleaved(tensor_args.input) && dram_interleaved(std::get<0>(outputs)) &&
                dram_interleaved(std::get<1>(outputs)) && dram_interleaved(std::get<2>(outputs)) &&
                dram_interleaved(std::get<3>(outputs)),
-           "2D DWT requires FP32 TILE DRAM-interleaved input and output tensors");
+           "2D DWT requires an FP32 TILE interleaved input and DRAM-interleaved outputs");
   const uint32_t H = shape.height;
   const uint32_t W = shape.width;
   const auto signal = [](const uint32_t length) {
@@ -668,10 +678,10 @@ build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2D
   // The inverse only undoes the lifting steps on the coefficients (no signal extension), so every
   // boundary mode runs the same program; the mode only shapes the plan through the forward trace.
   const Logical2DShape band = logical_2d_shape(tensor_args.ll, "2D ILWT LL input");
-  TT_FATAL(dram_interleaved(tensor_args.ll) && dram_interleaved(tensor_args.lh) &&
-               dram_interleaved(tensor_args.hl) && dram_interleaved(tensor_args.hh) &&
+  TT_FATAL(tile_interleaved(tensor_args.ll) && tile_interleaved(tensor_args.lh) &&
+               tile_interleaved(tensor_args.hl) && tile_interleaved(tensor_args.hh) &&
                dram_interleaved(output),
-           "2D IDWT requires FP32 TILE DRAM-interleaved band and output tensors");
+           "2D IDWT requires FP32 TILE interleaved bands and a DRAM-interleaved output");
   TT_FATAL(logical_2d_shape(output, "2D ILWT output").batch_count == band.batch_count,
            "2D IDWT output batch does not match the band batch {}", band.batch_count);
   const uint32_t images = checked_u32(band.batch_count, "2D batch");
