@@ -67,6 +67,22 @@ constexpr bool kSpecializePredictUpdateStep = true;
 constexpr bool kSpecializePredictUpdateStep = false;
 #endif
 
+// How the step functions take a route's coefficients. Passed by value, the std::array argument of
+// each of the ~100 routes inlined into a 2D kernel gets its own stack slot: about 800 B of stack
+// for UNPACK and PACK in coif15 or coif17. Blackhole's 4 KB of TRISC local memory holds that. On
+// Wormhole the local memory is 2 KB and UNPACK and PACK keep 1 KB of it for the firmware's CB
+// interfaces (__ldm_bss_end = 0x428), so the stack overflows into the kernel's globals and the CB
+// interfaces and the kernel hangs or computes garbage. Wormhole passes a reference to static
+// storage instead (Step::coeff_bits, the static h of run_strided_groups, kUnreadCoeffs).
+#if defined(ARCH_WORMHOLE)
+template <uint32_t K> using CoeffsArg = const std::array<uint32_t, K> &;
+#else
+template <uint32_t K> using CoeffsArg = const std::array<uint32_t, K>;
+#endif
+
+// Coefficients that UNPACK and PACK pass to the step functions but never read.
+template <uint32_t K> inline constexpr std::array<uint32_t, K> kUnreadCoeffs{};
+
 struct FrameTokens {
   uint32_t cb_ready;
   uint32_t cb_route;
@@ -348,9 +364,8 @@ run_tap_blocks(const uint32_t cb_frames, const std::array<uint32_t, K> &h_coeffs
 template <bool Aligned, uint32_t K, bool InlineTerminalScale, uint32_t TerminalScalePacked,
           bool ScaleSource, bool ScaleBase, uint32_t SourceScalePacked, uint32_t BaseScalePacked>
 WAVELET_1D_STEP_ATTRIBUTES void
-run_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t, K> h_coeffs,
-                        const uint32_t base_page0, const uint32_t source_datum0,
-                        const uint32_t block_count) {
+run_predict_update_step(const uint32_t cb_frames, CoeffsArg<K> h_coeffs, const uint32_t base_page0,
+                        const uint32_t source_datum0, const uint32_t block_count) {
   static_assert(K > 0 || !kSpecializePredictUpdateStep,
                 "Predict/update steps must have at least one coefficient");
   static_assert(K <= device_protocol::kStepCoeffCapacity,
@@ -407,9 +422,8 @@ run_predict_update_step(const uint32_t cb_frames, const std::array<uint32_t, K> 
 // source_datum0 + (16 - j) * Stride, a whole 16 B page when Stride == 16.
 template <uint32_t K, uint32_t Stride, uint32_t PostScalePacked>
 WAVELET_1D_STEP_ATTRIBUTES void
-run_aligned_group(const uint32_t cb_frames, const std::array<uint32_t, K> h_coeffs,
-                  const uint32_t base_page0, const uint32_t source_datum0,
-                  const uint32_t block_count) {
+run_aligned_group(const uint32_t cb_frames, CoeffsArg<K> h_coeffs, const uint32_t base_page0,
+                  const uint32_t source_datum0, const uint32_t block_count) {
   static_assert(K >= 1 && K <= 3, "aligned-tap group holds 1..3 taps");
   uint32_t tap_page[3] = {0, 0, 0};
   uint32_t tap_x[3] = {0, 0, 0};
@@ -461,12 +475,12 @@ inline void run_strided_groups(const uint32_t cb_frames, const FrameTokens &toke
       route_begin(tokens, false);
     }
     if constexpr (kSpecializePredictUpdateStep) {
-      constexpr std::array<uint32_t, n> h = folded_coeff_group<K, offset, n>(
+      static constexpr std::array<uint32_t, n> h = folded_coeff_group<K, offset, n>(
           Step::coeff_bits, ScaleSource ? SourceScalePacked : 0U, ScaleBase ? BaseScalePacked : 0U);
       run_aligned_group<n, Stride, post>(cb_frames, h, base_page0, source_datum0 - offset * Stride,
                                          block_count);
     } else {
-      run_aligned_group<n, Stride, 0>(cb_frames, std::array<uint32_t, n>{}, base_page0,
+      run_aligned_group<n, Stride, 0>(cb_frames, kUnreadCoeffs<n>, base_page0,
                                       source_datum0 - offset * Stride, block_count);
     }
     run_strided_groups<Step, Stride, Group + 1, ScaleSource, ScaleBase, SourceScalePacked,
@@ -546,7 +560,7 @@ inline void run_static_steps(const uint32_t cb_frames, const FrameTokens &tokens
         } else {
           constexpr uint32_t k = aligned ? Step::k : 0;
           run_predict_update_step<aligned, k, false, 0, false, false, 0, 0>(
-              cb_frames, std::array<uint32_t, k>{}, base_page0, source_datum0, block_count);
+              cb_frames, kUnreadCoeffs<k>, base_page0, source_datum0, block_count);
         }
       }
       route_end(tokens, ExecutableIndex + 1 == route_count);
