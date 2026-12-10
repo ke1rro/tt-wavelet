@@ -1,0 +1,205 @@
+..........F.sF......s................................................... [ 71%]
+........................F..sF                                            [100%]
+=================================== FAILURES ===================================
+_________________ test_installed_metadata_types_and_ownership __________________
+
+    def test_installed_metadata_types_and_ownership():
+        import ttnn
+        import ttwt
+        import ttwt._ttwt as native
+    
+        site = Path(sys.prefix) / "lib/python3.10/site-packages"
+>       assert Path(ttwt.__file__).resolve().is_relative_to(site)
+E       AssertionError: assert False
+E        +  where False = is_relative_to(PosixPath('/home/user/tt-wavelet/.venv/lib/python3.10/site-packages'))
+E        +    where is_relative_to = PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py').is_relative_to
+E        +      where PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py') = resolve()
+E        +        where resolve = PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py').resolve
+E        +          where PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py') = Path('/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py')
+E        +            where '/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py' = <module 'ttwt' from '/home/user/tt-wavelet/build-wh/python/ttwt/__init__.py'>.__file__
+
+tests/python/test_installed_wheel.py:49: AssertionError
+_________ test_package_initializes_root_and_canonical_reinitialization _________
+
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-2/test_package_initializes_root_0')
+
+    def test_package_initializes_root_and_canonical_reinitialization(tmp_path):
+        import ttwt
+        from ttwt import _ttwt as native
+    
+        root = package_root() / "resources"
+        assert Path(native._get_resource_root()) == root
+        assert set(ttwt.__all__) == {"dwt_coeff_len", "dwt", "idwt", "dwt_2d", "idwt_2d"}
+        assert not hasattr(ttwt, "_set_resource_root")
+        assert not hasattr(ttwt, "_get_resource_root")
+        alias = tmp_path / "resources-link"
+        alias.symlink_to(root, target_is_directory=True)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: native._set_resource_root(str(alias)), range(32)))
+        assert Path(native._get_resource_root()) == root
+>       assert (
+            len(list(root.rglob("*.hpp"))) == 115
+        )  # Generated and shared/primitives/protocol/planner headers
+E       AssertionError: assert 116 == 115
+E        +  where 116 = len([PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/generated/wavelet_schemes/bior1_3.hpp'), PosixPa....hpp'), PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/generated/wavelet_schemes/db34.hpp'), ...])
+E        +    where [PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/generated/wavelet_schemes/bior1_3.hpp'), PosixPa....hpp'), PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/resources/ttwt/generated/wavelet_schemes/db34.hpp'), ...] = list(<generator object Path.rglob at 0x79a561e7c580>)
+E        +      where <generator object Path.rglob at 0x79a561e7c580> = rglob('*.hpp')
+E        +        where rglob = PosixPath('/home/user/tt-wavelet/build-wh/python/ttwt/resources').rglob
+
+tests/python/test_runtime_resources.py:47: AssertionError
+________ test_all_discrete_schemes_forward_inverse_precision_2d[smooth] ________
+
+device = MeshDevice(1x1 grid, 1 devices), boundary_mode = 'smooth'
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(1800)
+    @pytest.mark.parametrize("boundary_mode", BOUNDARY_MODES)
+    def test_all_discrete_schemes_forward_inverse_precision_2d(
+        device: ttnn.MeshDevice,
+        boundary_mode: str,
+    ) -> None:
+        shape = (33, 35)
+        y = torch.arange(shape[0], dtype=torch.float32).reshape(-1, 1)
+        x = torch.arange(shape[1], dtype=torch.float32).reshape(1, -1)
+        signal = torch.sin(0.17 * x) + torch.cos(0.11 * y)
+        signal_fp32 = signal.numpy()
+        signal_fp64 = signal_fp32.astype(np.float64)
+        input_tensor = ttnn.from_torch(
+            signal,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    
+        precision_results: list[PrecisionResult] = []
+        for scheme in SCHEMES:
+            outputs = ttwt.dwt_2d(input_tensor, scheme, boundary_mode=boundary_mode)
+            reconstructed = ttwt.idwt_2d(
+                *outputs,
+                scheme,
+                shape,
+                boundary_mode=boundary_mode,
+            )
+    
+            wavelet = pywt.Wavelet(scheme)
+            coefficient_shape = (
+                pywt.dwt_coeff_len(shape[0], wavelet.dec_len, mode=boundary_mode),
+                pywt.dwt_coeff_len(shape[1], wavelet.dec_len, mode=boundary_mode),
+            )
+            ll_ref64, (hl_ref64, lh_ref64, hh_ref64) = pywt.dwt2(
+                signal_fp64, scheme, mode=boundary_mode
+            )
+            ll_pywt32, (hl_pywt32, lh_pywt32, hh_pywt32) = pywt.dwt2(
+                signal_fp32, scheme, mode=boundary_mode
+            )
+            reconstructed_ref64 = pywt.idwt2(
+                (ll_ref64, (hl_ref64, lh_ref64, hh_ref64)), scheme, mode=boundary_mode
+            )[: shape[0], : shape[1]]
+            reconstructed_pywt32 = pywt.idwt2(
+                (ll_pywt32, (hl_pywt32, lh_pywt32, hh_pywt32)), scheme, mode=boundary_mode
+            )[: shape[0], : shape[1]]
+            output_hosts = tuple(ttnn.to_torch(output) for output in outputs)
+            tt_outputs = tuple(output.numpy() for output in output_hosts)
+            reconstructed_host = ttnn.to_torch(reconstructed)
+            reconstructed_tt32 = reconstructed_host.numpy()
+            references = (
+                ("LL", ll_ref64, ll_pywt32),
+                ("LH", lh_ref64, lh_pywt32),
+                ("HL", hl_ref64, hl_pywt32),
+                ("HH", hh_ref64, hh_pywt32),
+            )
+            for (output_name, reference_fp64, pywt_fp32), tt_fp32 in zip(references, tt_outputs):
+                result = measure_fp32_precision(
+                    reference_fp64,
+                    pywt_fp32,
+                    tt_fp32,
+                    wavelet=scheme,
+                    boundary_mode=boundary_mode,
+                    operation="DWT2D",
+                    output_name=output_name,
+                    input_shape=shape,
+                    device_tolerance=DEVICE_FP32_TOLERANCE_2D[boundary_mode],
+                )
+                if result is not None:
+                    precision_results.append(result)
+            reconstructed_result = measure_fp32_precision(
+                reconstructed_ref64,
+                reconstructed_pywt32,
+                reconstructed_tt32,
+                wavelet=scheme,
+                boundary_mode=boundary_mode,
+                operation="DWT2D+IDWT2D",
+                output_name="reconstructed",
+                input_shape=shape,
+                device_tolerance=DEVICE_FP32_TOLERANCE_2D[boundary_mode],
+            )
+            if reconstructed_result is not None:
+                precision_results.append(reconstructed_result)
+    
+            for output, output_host in zip(outputs, output_hosts):
+                assert tuple(output.shape) == coefficient_shape
+                assert torch.isfinite(output_host).all(), scheme
+            assert tuple(reconstructed.shape) == shape
+            assert torch.isfinite(reconstructed_host).all(), scheme
+    
+        assert len(precision_results) == (len(SCHEMES) - len(KNOWN_FACTORIZATION_ERROR_SCHEMES)) * 5
+>       assert_precision_results(precision_results)
+
+tests/python/test_wavelet_all_schemes.py:336: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+results = [PrecisionResult(wavelet='bior1.1', boundary_mode='smooth', operation='DWT2D', output_name='LL', input_shape=(33, 35),...s=7.990977695938214e-08, direct_fp32_difference=3.5680644892570464e-07, allowed_tolerance=0.00020095367431640626), ...]
+
+    def assert_precision_results(results: list[PrecisionResult]) -> None:
+        failures = [result for result in results if result.score > result.allowed_tolerance]
+        if failures:
+            diagnostics = [f"{len(failures)} precision regressions"]
+            for precision_class in FACTORIZATION_ALLOWANCE:
+                class_failures = [
+                    result for result in failures if result.precision_class == precision_class
+                ]
+                if class_failures:
+                    worst = max(
+                        class_failures, key=lambda result: result.score / result.allowed_tolerance
+                    )
+                    diagnostics.append(
+                        f"{precision_class}: {len(class_failures)} failures; worst case:\n{format_precision_result(worst)}"
+                    )
+>           pytest.fail("\n\n".join(diagnostics))
+E           Failed: 14 precision regressions
+E           
+E           GREEN: 14 failures; worst case:
+E           wavelet=coif17
+E           mode=smooth
+E           operation=DWT2D
+E           output=LH
+E           input_shape=(33, 35)
+E           class=GREEN
+E           PyWT FP64 -> PyWT FP32: 1.94317431e-06
+E           PyWT FP64 -> TT FP32: 2.39059469e-03
+E           normalized excess: 2.38865151e-03
+E           TT FP32 -> PyWT FP32: 2.38924317e-03
+E           allowed: 2.00953674e-04
+
+tests/python/test_wavelet_all_schemes.py:160: Failed
+_______________________ test_installed_extension_runpath _______________________
+
+    def test_installed_extension_runpath():
+        import ttwt._ttwt as native
+    
+        dynamic = subprocess.check_output(["readelf", "-d", native.__file__], text=True)
+        paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[([^]]*)\]", dynamic)
+>       assert paths == ["$ORIGIN/../ttnn/build/lib"]
+E       AssertionError: assert ['/home/user/...etal/tt_stl:'] == ['$ORIGIN/../ttnn/build/lib']
+E         
+E         At index 0 diff: '/home/user/tt-wavelet/build-wh/tt-metal/ttnn:/home/user/tt-wavelet/build-wh/tt-metal/tt_metal:/home/user/tt-wavelet/build-wh/tt-metal/lib:/home/user/tt-wavelet/build-wh/tt-metal/tt_metal/third_party/umd/lib:/home/user/tt-wavelet/build-wh/tt-metal/tt_stl:' != '$ORIGIN/../ttnn/build/lib'
+E         Use -v to get more diff
+
+tests/python/test_wheel_package.py:72: AssertionError
+=========================== short test summary info ============================
+SKIPPED [1] tests/python/test_installed_wheel.py:214: The official provider does not expose upstream Wavelet
+SKIPPED [1] tests/python/test_runtime_resources.py:103: This raw-module diagnostic requires the relocatable build
+SKIPPED [1] tests/python/test_wheel_package.py:28: Set TT_WAVELET_WHEEL to the candidate wheel
+4 failed, 94 passed, 3 skipped in 515.29s (0:08:35)
+pytest exit 1

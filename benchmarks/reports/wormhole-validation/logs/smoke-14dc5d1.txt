@@ -1,0 +1,10 @@
+2026-12-10 06:26:04.738 +00:00 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/user/.cache/ttnn,model_cache_path=/home/user/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+grid 8-8
+haar max abs err 2.4982067259315954e-07
+bior3.9 max abs err 9.577296680163272e-07
+coif17 max abs err 1.5028599172073331e-05
+
+real	0m8.988s
+user	0m8.664s
+sys	0m7.339s
