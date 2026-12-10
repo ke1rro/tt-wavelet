@@ -57,6 +57,26 @@ ALWI uint32_t as_bits(const float value) {
   return bits;
 }
 
+// x - y for FP32 bit patterns. The RISC-V has no FPU: normal operands with equal sign and exponent
+// subtract exactly in integer arithmetic, everything else goes through soft-float.
+ALWI uint32_t subtract_f32(const uint32_t x, const uint32_t y) {
+  const uint32_t exponent = (x >> 23) & 0xFFU;
+  if (((x ^ y) >> 23) == 0 && exponent != 0 && exponent != 0xFFU) {
+    const uint32_t mx = x & 0x7FFFFFU;
+    const uint32_t my = y & 0x7FFFFFU;
+    if (mx == my) {
+      return 0;
+    }
+    const uint32_t d = mx > my ? mx - my : my - mx;
+    const uint32_t shift = static_cast<uint32_t>(__builtin_clz(d)) - 8U;
+    if (exponent > shift) {
+      const uint32_t sign = (x & 0x80000000U) ^ (mx > my ? 0U : 0x80000000U);
+      return sign | ((exponent - shift) << 23) | ((d << shift) & 0x7FFFFFU);
+    }
+  }
+  return as_bits(as_float(x) - as_float(y));
+}
+
 // Deinterleaves one 16-datum face row (even -> a, odd -> b). Needs the L0 data cache on: loads
 // touch each 16 B line once before the hits, and stores come in runs of four (merged 16 B writes).
 ALWI void split16(const uint32_t src_addr, const uint32_t a_addr, const uint32_t b_addr) {
@@ -166,8 +186,8 @@ void forward_difference_rows(const InputAccessor &input, const uint32_t staging,
       for (uint32_t t = 0; t < count; ++t) {
         for (uint32_t c = 0; c < 32U && 32U * (tx0 + t) + c < W; ++c) {
           const uint32_t tt = 32U * (tx0 + t) + c + lpx;
-          const float value = as_float(src[64U * t + c]) - as_float(src[64U * t + 32U + c]);
-          ((tt & 1U) != 0 ? odd : even)[tt >> 1] = as_bits(value);
+          ((tt & 1U) != 0 ? odd : even)[tt >> 1] =
+              subtract_f32(src[64U * t + c], src[64U * t + 32U + c]);
         }
       }
     }
