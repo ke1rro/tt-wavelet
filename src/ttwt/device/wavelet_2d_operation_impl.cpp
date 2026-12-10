@@ -679,7 +679,11 @@ template <typename Scheme>
   io.inverse = false;
   io.frame_sets = frame_sets;
   io.boundary_mode = operation_attributes.boundary_mode;
-  const uint32_t items0 = tt::div_up(H, io.phase0.rows);
+  // Smooth mode extends y from the row-transformed x[0] - x[1] and x[H - 1] - x[H - 2], two extra
+  // pass-0 rows: extrapolating the transformed rows themselves amplifies their rounding error.
+  const uint32_t difference_rows = io.boundary_mode == BoundaryMode::kSmooth && H > 1 ? 2U : 0U;
+  const uint32_t items0 =
+      tt::div_up(H, io.phase0.rows) + tt::div_up(difference_rows, io.phase0.rows);
   const uint32_t items1 = 2U * strips * io.phase1.chunk_count;
   io.phase0_items = images * items0;
   io.phase1_items = images * items1;
@@ -708,11 +712,11 @@ template <typename Scheme>
   io.geometry[lwt_2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
   io.geometry[lwt_2d_config::kBandPages] = tt::div_up(cy, 32U) * tt::div_up(cx, 32U);
   io.geometry[lwt_2d_config::kImPagesPerImage] = im_pages_per_image;
-  // Column pages hold ceil(H / 2) strip rows, padded to an odd multiple of 8 KiB: pitches like
+  // Column pages hold one parity's strip rows, padded to an odd multiple of 8 KiB: pitches like
   // 128 / 256 / 320 KiB keep neighbouring pages on the same DRAM bank bits, so strips conflict.
   constexpr uint32_t kColumnPageGranule = 8192;
-  const uint32_t column_page_granules =
-      tt::div_up(tt::div_up(H, 2U) * lwt_2d_config::kStripBytes, kColumnPageGranule);
+  const uint32_t column_page_granules = tt::div_up(
+      tt::div_up(H + difference_rows, 2U) * lwt_2d_config::kStripBytes, kColumnPageGranule);
   io.im_page_bytes = (column_page_granules | 1U) * kColumnPageGranule;
   return build_workload_2d(mesh_device, io, tensor_coords);
 }

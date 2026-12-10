@@ -85,6 +85,96 @@ ALWI void split16(const uint32_t src_addr, const uint32_t a_addr, const uint32_t
   b[7] = v15;
 }
 
+// x extension of frame rows [0, nr) from the interior samples already stored in them.
+template <BoundaryMode Boundary>
+ALWI void extend_rows_x(const uint32_t even_base, const uint32_t odd_base, const uint32_t row_bytes,
+                        const uint32_t nr) {
+  const uint32_t W = geom(cfg::kWidth);
+  const uint32_t lpx = geom(cfg::kLeftPadX);
+  const uint32_t eb = hword(cfg::kInitBegin0);
+  const uint32_t el = hword(cfg::kInitLength0);
+  const uint32_t ob = hword(cfg::kInitBegin1);
+  const uint32_t ol = hword(cfg::kInitLength1);
+  const uint32_t even_lo = (lpx + 1U) / 2U;
+  const uint32_t even_hi = (lpx + W + 1U) / 2U;
+  const uint32_t odd_lo = lpx / 2U;
+  const uint32_t odd_hi = (lpx + W) / 2U;
+  for (uint32_t r = 0; r < nr; ++r) {
+    auto *even = reinterpret_cast<uint32_t *>(even_base + r * row_bytes);
+    auto *odd = reinterpret_cast<uint32_t *>(odd_base + r * row_bytes);
+    const auto fill = [&](uint32_t *stream, const uint32_t i, const uint32_t parity) {
+      const int32_t x = static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpx);
+      if constexpr (Boundary == BoundaryMode::kSymmetric) {
+        const uint32_t tt = reflect(x, W) + lpx;
+        stream[i] = ((tt & 1U) != 0 ? odd : even)[tt >> 1];
+      } else {
+        const auto read = [&](const uint32_t m) {
+          const uint32_t tt = m + lpx;
+          return as_float(((tt & 1U) != 0 ? odd : even)[tt >> 1]);
+        };
+        stream[i] = as_bits(ext::evaluate_extended_index_i32<Boundary>(
+            ext::make_extended_index_i32<Boundary>(x, W), W, read));
+      }
+    };
+    for (uint32_t i = eb; i < min_u32(eb + el, even_lo); ++i) {
+      fill(even, i, 0);
+    }
+    for (uint32_t i = max_u32(eb, even_hi); i < eb + el; ++i) {
+      fill(even, i, 0);
+    }
+    for (uint32_t i = ob; i < min_u32(ob + ol, odd_lo); ++i) {
+      fill(odd, i, 1);
+    }
+    for (uint32_t i = max_u32(ob, odd_hi); i < ob + ol; ++i) {
+      fill(odd, i, 1);
+    }
+  }
+}
+
+// Smooth mode: rows x[0] - x[1] and x[H - 1] - x[H - 2], from which pass 1 extrapolates y.
+template <BoundaryMode Boundary, typename InputAccessor>
+void forward_difference_rows(const InputAccessor &input, const uint32_t staging,
+                             const uint32_t staging_bytes, const uint32_t even_base,
+                             const uint32_t odd_base, const uint32_t row_bytes,
+                             const uint32_t first, const uint32_t nr, const uint32_t page_base) {
+  const uint32_t H = geom(cfg::kHeight);
+  const uint32_t W = geom(cfg::kWidth);
+  const uint32_t Wt = geom(cfg::kImageTilesPerRow);
+  const uint32_t lpx = geom(cfg::kLeftPadX);
+  const uint32_t group = staging_bytes / (4U * cfg::kStripBytes);
+  const auto *src = reinterpret_cast<const volatile uint32_t *>(staging);
+  for (uint32_t r = 0; r < nr; ++r) {
+    const bool top = first + r == 0;
+    const uint32_t rows[2] = {top ? 0U : H - 1U, top ? 1U : H - 2U};
+    auto *even = reinterpret_cast<volatile uint32_t *>(even_base + r * row_bytes);
+    auto *odd = reinterpret_cast<volatile uint32_t *>(odd_base + r * row_bytes);
+    for (uint32_t tx0 = 0; tx0 < Wt; tx0 += group) {
+      const uint32_t count = min_u32(group, Wt - tx0);
+      for (uint32_t t = 0; t < count; ++t) {
+        for (uint32_t k = 0; k < 2U; ++k) {
+          const uint32_t y = rows[k];
+          const uint32_t page = page_base + (y / 32U) * Wt + tx0 + t;
+          const uint32_t offset =
+              2U * ((y % 32U) / 16U) * cfg::kFaceBytes + (y % 16U) * cfg::kStripBytes;
+          const uint32_t dst = staging + (4U * t + 2U * k) * cfg::kStripBytes;
+          noc_async_read(input.get_noc_addr(page, offset), dst, cfg::kStripBytes);
+          noc_async_read(input.get_noc_addr(page, offset + cfg::kFaceBytes), dst + cfg::kStripBytes,
+                         cfg::kStripBytes);
+        }
+      }
+      noc_async_read_barrier();
+      for (uint32_t t = 0; t < count; ++t) {
+        for (uint32_t c = 0; c < 32U && 32U * (tx0 + t) + c < W; ++c) {
+          const uint32_t tt = 32U * (tx0 + t) + c + lpx;
+          const float value = as_float(src[64U * t + c]) - as_float(src[64U * t + 32U + c]);
+          ((tt & 1U) != 0 ? odd : even)[tt >> 1] = as_bits(value);
+        }
+      }
+    }
+  }
+  extend_rows_x<Boundary>(even_base, odd_base, row_bytes, nr);
+}
+
 // Forward pass 0: rows [y0, y0 + nr) of one face-row band; padded index t = x + lpx goes to stream
 // t & 1 at split index t >> 1. The staging halves are double buffered, one read trid per half.
 template <BoundaryMode Boundary, typename InputAccessor>
@@ -98,11 +188,22 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
   const uint32_t pitch = geom(cfg::kRowPitch);
   const uint32_t lpx = geom(cfg::kLeftPadX);
   const uint32_t eb = hword(cfg::kInitBegin0);
-  const uint32_t el = hword(cfg::kInitLength0);
   const uint32_t ed = hword(cfg::kInitDatum0);
   const uint32_t ob = hword(cfg::kInitBegin1);
-  const uint32_t ol = hword(cfg::kInitLength1);
   const uint32_t od = hword(cfg::kInitDatum1);
+  // Element i of stream e in row r lives at frames + 4 * (base_e + r * pitch + i).
+  const uint32_t even_base = frames + 4U * (ed - eb);
+  const uint32_t odd_base = frames + 4U * (od - ob);
+  const uint32_t row_bytes = 4U * pitch;
+  if constexpr (Boundary == BoundaryMode::kSmooth) {
+    const uint32_t image_chunks = (H + R - 1U) / R;
+    if (chunk >= image_chunks) {
+      const uint32_t first = (chunk - image_chunks) * R;
+      forward_difference_rows<Boundary>(input, staging, staging_bytes, even_base, odd_base,
+                                        row_bytes, first, min_u32(R, 2U - first), page_base);
+      return;
+    }
+  }
   const uint32_t y0 = chunk * R;
   const uint32_t nr = min_u32(R, H - y0);
   const uint32_t ty = y0 / 32U;
@@ -112,10 +213,6 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
   const uint32_t tile_bytes = 2U * piece;
   const uint32_t half_bytes = staging_bytes / 2U;
   const uint32_t group = half_bytes / tile_bytes;
-  // Element i of stream e in row r lives at frames + 4 * (base_e + r * pitch + i).
-  const uint32_t even_base = frames + 4U * (ed - eb);
-  const uint32_t odd_base = frames + 4U * (od - ob);
-  const uint32_t row_bytes = 4U * pitch;
 
   const auto issue = [&](const uint32_t tx0, const uint32_t half) {
     const uint32_t count = min_u32(group, Wt - tx0);
@@ -186,41 +283,7 @@ ALWI void forward_rows(const InputAccessor &input, const uint32_t frames, const 
     half ^= 1U;
   }
   noc_async_read_set_trid(0);
-  // x extension reads the interior samples already in the frames (the whole row is stored).
-  const uint32_t even_lo = (lpx + 1U) / 2U;
-  const uint32_t even_hi = (lpx + W + 1U) / 2U;
-  const uint32_t odd_lo = lpx / 2U;
-  const uint32_t odd_hi = (lpx + W) / 2U;
-  for (uint32_t r = 0; r < nr; ++r) {
-    auto *even = reinterpret_cast<uint32_t *>(even_base + r * row_bytes);
-    auto *odd = reinterpret_cast<uint32_t *>(odd_base + r * row_bytes);
-    const auto fill = [&](uint32_t *stream, const uint32_t i, const uint32_t parity) {
-      const int32_t x = static_cast<int32_t>(2U * i + parity) - static_cast<int32_t>(lpx);
-      if constexpr (Boundary == BoundaryMode::kSymmetric) {
-        const uint32_t tt = reflect(x, W) + lpx;
-        stream[i] = ((tt & 1U) != 0 ? odd : even)[tt >> 1];
-      } else {
-        const auto read = [&](const uint32_t m) {
-          const uint32_t tt = m + lpx;
-          return as_float(((tt & 1U) != 0 ? odd : even)[tt >> 1]);
-        };
-        stream[i] = as_bits(ext::evaluate_extended_index_i32<Boundary>(
-            ext::make_extended_index_i32<Boundary>(x, W), W, read));
-      }
-    };
-    for (uint32_t i = eb; i < min_u32(eb + el, even_lo); ++i) {
-      fill(even, i, 0);
-    }
-    for (uint32_t i = max_u32(eb, even_hi); i < eb + el; ++i) {
-      fill(even, i, 0);
-    }
-    for (uint32_t i = ob; i < min_u32(ob + ol, odd_lo); ++i) {
-      fill(odd, i, 1);
-    }
-    for (uint32_t i = max_u32(ob, odd_hi); i < ob + ol; ++i) {
-      fill(odd, i, 1);
-    }
-  }
+  extend_rows_x<Boundary>(even_base, odd_base, row_bytes, nr);
 }
 
 // y extension row for a non-sample operation; its source strip rows are read into `scratch`
@@ -229,6 +292,22 @@ template <BoundaryMode Boundary, typename ImAccessor>
 void extend_strip_row(const ImAccessor &im, const uint32_t column0, const uint32_t H,
                       const ext::ExtendedIndexI32 &e, const uint32_t dst, const uint32_t scratch) {
   volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(dst);
+  if constexpr (Boundary == BoundaryMode::kSmooth) {
+    // edge + distance * (edge - neighbour), the difference row coming from pass 0 (rows H, H + 1).
+    const uint32_t y = e.source_index;
+    const uint32_t d = e.source_index < e.auxiliary_index ? H : H + 1U;
+    noc_async_read(im.get_noc_addr(column0 + (y & 1U), (y >> 1) * cfg::kStripBytes), scratch,
+                   cfg::kStripBytes);
+    noc_async_read(im.get_noc_addr(column0 + (d & 1U), (d >> 1) * cfg::kStripBytes),
+                   scratch + cfg::kStripBytes, cfg::kStripBytes);
+    noc_async_read_barrier();
+    const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(scratch);
+    const float distance = static_cast<float>(e.distance);
+    for (uint32_t j = 0; j < cfg::kStrip; ++j) {
+      out[j] = as_bits(as_float(src[j]) + distance * as_float(src[cfg::kStrip + j]));
+    }
+    return;
+  }
   if (e.operation == ext::ExtensionOperation::kZero) {
     for (uint32_t j = 0; j < cfg::kStrip; ++j) {
       out[j] = 0;

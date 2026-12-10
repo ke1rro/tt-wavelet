@@ -49,8 +49,11 @@ ALWI void forward_rows(const ImAccessor &im, const uint32_t frames, const uint32
   const uint32_t R = geom(cfg::kRowsPerChunk);
   const uint32_t pitch = geom(cfg::kRowPitch);
   const uint32_t S = geom(cfg::kStrips);
-  const uint32_t y0 = chunk * R;
-  const uint32_t nr = min_u32(R, H - y0);
+  // Chunks past the image hold smooth mode's two difference rows, stored as rows H and H + 1.
+  const uint32_t image_chunks = (H + R - 1U) / R;
+  const bool image = chunk < image_chunks;
+  const uint32_t y0 = image ? chunk * R : H + (chunk - image_chunks) * R;
+  const uint32_t nr = min_u32(R, (image ? H : H + 2U) - y0);
   const uint32_t final_datum[2] = {hword(cfg::kFinalEvenDatum), hword(cfg::kFinalOddDatum)};
   const uint32_t groups = min_u32(kPeriod, S);
   const uint32_t row_bytes = 4U * pitch;
