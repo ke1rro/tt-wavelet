@@ -595,6 +595,28 @@ def test_lwt_ilwt_2d_shapes_and_boundary_modes(
     assert_fp32_close(ttnn.to_torch(reconstructed), signal)
 
 
+@pytest.mark.parametrize(
+    ("shape", "wavelet", "boundary_mode"),
+    [((2, 129_024), "db1", "symmetric"), ((3, 250_001), "coif17", "periodic")],
+)
+def test_lwt_ilwt_2d_rows_wider_than_two_frame_sets(
+    device: ttnn.MeshDevice, shape: tuple[int, int], wavelet: str, boundary_mode: str
+) -> None:
+    height, width = shape
+    y = torch.arange(height, dtype=torch.float32).reshape(-1, 1)
+    x = torch.arange(width, dtype=torch.float32).reshape(1, -1)
+    signal = torch.sin(1.3e-3 * x) + torch.cos(0.7 * y)
+
+    ll_ref, (hl_ref, lh_ref, hh_ref) = pywt.dwt2(signal.numpy(), wavelet, mode=boundary_mode)
+    bands = ttwt.dwt_2d(to_device_2d(device, signal), wavelet, boundary_mode=boundary_mode)
+    for result, reference in zip(bands, (ll_ref, lh_ref, hl_ref, hh_ref)):
+        assert tuple(result.shape) == reference.shape
+        assert_fp32_close(ttnn.to_torch(result), torch.from_numpy(reference))
+
+    reconstructed = ttwt.idwt_2d(*bands, wavelet, shape, boundary_mode=boundary_mode)
+    assert_fp32_close(ttnn.to_torch(reconstructed), signal)
+
+
 def test_wavelet_2d_interleaved_l1_input_matches_dram_multichunk(
     device: ttnn.MeshDevice,
 ) -> None:

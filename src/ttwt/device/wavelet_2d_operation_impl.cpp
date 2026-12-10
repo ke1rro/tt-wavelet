@@ -252,20 +252,31 @@ constexpr uint32_t kWriterStagingBytes = 16U * 1024U;
 constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 constexpr uint32_t kSemArrive = 0;
 constexpr uint32_t kSemGo = 1;
-constexpr uint32_t kFrameSets = 2;
 constexpr const char *kReaderKernel = "dataflow/lwt_2d_reader.cpp";
 constexpr const char *kWriterKernel = "dataflow/lwt_2d_writer.cpp";
 constexpr const char *kComputeKernel = "compute/lwt_compute.cpp";
 
-// Bytes of one frame set: two sets share a CB of 16 B pages (at most 65535 pages).
-[[nodiscard]] uint64_t set_budget_2d(const uint32_t available_l1_bytes) {
+// Bytes of one frame set: the sets share a CB of 16 B pages (at most 65535 pages).
+[[nodiscard]] uint64_t set_budget_2d(const uint32_t available_l1_bytes, const uint32_t sets) {
   const uint64_t fixed = kReservedL1Bytes + kReaderStagingBytes + kWriterStagingBytes;
   if (available_l1_bytes <= fixed + 64U * 1024U) {
     return 0;
   }
   constexpr uint64_t kMaxFramesBytes =
       uint64_t{65535} * frame_protocol::kPageElements * sizeof(float);
-  return std::min<uint64_t>(available_l1_bytes - fixed, kMaxFramesBytes) / kFrameSets;
+  return std::min<uint64_t>(available_l1_bytes - fixed, kMaxFramesBytes) / sets;
+}
+
+// Two frame sets overlap a chunk's I/O with the previous chunk's compute. Rows too wide for two
+// sets run with one.
+template <typename PlanPasses>
+[[nodiscard]] uint32_t plan_frame_sets(const uint32_t available_l1_bytes, PlanPasses &&plan) {
+  for (const uint32_t sets : {2U, 1U}) {
+    if (plan(set_budget_2d(available_l1_bytes, sets))) {
+      return sets;
+    }
+  }
+  return 0;
 }
 
 // Inputs may live in DRAM or L1 (the reader keeps one accessor per input); the writer and the
@@ -367,6 +378,7 @@ struct Program2D {
   std::array<tt::tt_metal::Buffer *, 4> outputs{};
   uint32_t im_pages{0};
   uint32_t im_page_bytes{0};
+  uint32_t frame_sets{2};
   // Forward x/y extension mode (the inverse reads coefficients and extends nothing).
   BoundaryMode boundary_mode{BoundaryMode::kSymmetric};
 };
@@ -427,10 +439,10 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
       mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
 
   tt::tt_metal::ProgramDescriptor descriptor;
-  add_cb(descriptor, core_set, kFramesCb, kFrameSets * set_pages,
+  add_cb(descriptor, core_set, kFramesCb, io.frame_sets * set_pages,
          frame_protocol::kPageElements * sizeof(float), false);
   for (const uint32_t cb : {kReadyCb, kDoneCb, kFreeCb}) {
-    add_cb(descriptor, core_set, cb, kFrameSets, l1_alignment, false);
+    add_cb(descriptor, core_set, cb, io.frame_sets, l1_alignment, false);
   }
   add_cb(descriptor, core_set, kRouteCb, 1, l1_alignment, false);
   add_cb(descriptor, core_set, kReaderStagingCb, 1, kReaderStagingBytes, false);
@@ -537,7 +549,7 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
     reader_args.push_back(work0[index].chunk_count);
     reader_args.push_back(work1[index].chunk_begin);
     reader_args.push_back(work1[index].chunk_count);
-    reader_args.push_back(kFrameSets);
+    reader_args.push_back(io.frame_sets);
     reader_args.push_back(set_bytes);
     reader_args.push_back(static_cast<uint32_t>(coordinator.x));
     reader_args.push_back(static_cast<uint32_t>(coordinator.y));
@@ -560,7 +572,7 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
     writer_args.push_back(work0[index].chunk_count);
     writer_args.push_back(work1[index].chunk_begin);
     writer_args.push_back(work1[index].chunk_count);
-    writer_args.push_back(kFrameSets);
+    writer_args.push_back(io.frame_sets);
     writer_args.push_back(set_bytes);
     writer_args.push_back(static_cast<uint32_t>(coordinator.x));
     writer_args.push_back(static_cast<uint32_t>(coordinator.y));
@@ -568,7 +580,7 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
 
     tt::tt_metal::KernelDescriptor::RTArgList compute_args;
     compute_args.push_back(work0[index].chunk_count);
-    compute_args.push_back(kFrameSets);
+    compute_args.push_back(io.frame_sets);
     compute_args.push_back(set_pages);
     compute_args.push_back(work1[index].chunk_count);
     compute.emplace_runtime_args(core, compute_args);
@@ -620,24 +632,28 @@ template <typename Scheme>
            "2D DWT output bands {}x{} (batch {}) do not match the planned {}x{} (batch {})",
            band.height, band.width, band.batch_count, cy, cx, shape.batch_count);
   const uint32_t images = checked_u32(shape.batch_count, "2D batch");
-  const uint64_t budget = set_budget_2d(operation_attributes.available_l1_bytes);
   const uint32_t cores = wavelet_program_utils::worker_core_count(
       mesh_device, "2D wavelet transforms require at least one worker core");
   const uint32_t strips = tt::div_up(cx, lwt_2d_config::kStrip);
-  auto rows = pick_rows_plan(
-      [&](const uint32_t r) {
-        return make_forward_axis_plan(x_plan, Scheme::delay_even, Scheme::delay_odd,
-                                      x_plan.output_length, 1, r);
-      },
-      H, cores, budget, /*inverse=*/false);
-  auto cols = pick_strip_plan(
-      [&](const size_t len) {
-        return make_forward_axis_plan(y_plan, Scheme::delay_even, Scheme::delay_odd, len,
-                                      lwt_2d_config::kStrip, 1);
-      },
-      y_plan.output_length, 2U * strips, cores, budget, 32, /*single_wave=*/true);
-  TT_FATAL(rows && cols && rows->chunk_count == 1,
-           "2D DWT input {}x{} does not fit the per-core L1 frame budget", H, W);
+  std::optional<AxisFramePlan> rows;
+  std::optional<AxisFramePlan> cols;
+  const uint32_t frame_sets =
+      plan_frame_sets(operation_attributes.available_l1_bytes, [&](const uint64_t budget) {
+        rows = pick_rows_plan(
+            [&](const uint32_t r) {
+              return make_forward_axis_plan(x_plan, Scheme::delay_even, Scheme::delay_odd,
+                                            x_plan.output_length, 1, r);
+            },
+            H, cores, budget, /*inverse=*/false);
+        cols = pick_strip_plan(
+            [&](const size_t len) {
+              return make_forward_axis_plan(y_plan, Scheme::delay_even, Scheme::delay_odd, len,
+                                            lwt_2d_config::kStrip, 1);
+            },
+            y_plan.output_length, 2U * strips, cores, budget, 32, /*single_wave=*/true);
+        return rows && cols && rows->chunk_count == 1;
+      });
+  TT_FATAL(frame_sets != 0, "2D DWT input {}x{} does not fit the per-core L1 frame budget", H, W);
   constexpr size_t expected_routes = executable_step_count<Scheme>() - 1U;
   TT_FATAL(rows->routes.size() == expected_routes && cols->routes.size() == expected_routes,
            "2D DWT planner produced {}/{} routes, but the kernel ABI requires {}",
@@ -661,6 +677,7 @@ template <typename Scheme>
   io.phase0 = std::move(*rows);
   io.phase1 = std::move(*cols);
   io.inverse = false;
+  io.frame_sets = frame_sets;
   io.boundary_mode = operation_attributes.boundary_mode;
   const uint32_t items0 = tt::div_up(H, io.phase0.rows);
   const uint32_t items1 = 2U * strips * io.phase1.chunk_count;
@@ -727,23 +744,27 @@ build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2D
            "split stream holds",
            H, W, InverseScheme::name);
   const uint32_t cx = band.width;
-  const uint64_t budget = set_budget_2d(operation_attributes.available_l1_bytes);
   const uint32_t cores = wavelet_program_utils::worker_core_count(
       mesh_device, "2D wavelet transforms require at least one worker core");
   const uint32_t strips = tt::div_up(cx, lwt_2d_config::kStrip);
-  auto cols = pick_strip_plan(
-      [&](const size_t len) {
-        return make_inverse_axis_plan(y_inv, Scheme::delay_even, Scheme::delay_odd, len,
-                                      lwt_2d_config::kStrip, 1);
-      },
-      H, 2U * strips, cores, budget, 64, /*single_wave=*/false);
-  auto rows = pick_rows_plan(
-      [&](const uint32_t r) {
-        return make_inverse_axis_plan(x_inv, Scheme::delay_even, Scheme::delay_odd, W, 1, r);
-      },
-      H, cores, budget, /*inverse=*/true);
-  TT_FATAL(rows && cols && rows->chunk_count == 1,
-           "2D IDWT output {}x{} does not fit the per-core L1 frame budget", H, W);
+  std::optional<AxisFramePlan> cols;
+  std::optional<AxisFramePlan> rows;
+  const uint32_t frame_sets =
+      plan_frame_sets(operation_attributes.available_l1_bytes, [&](const uint64_t budget) {
+        cols = pick_strip_plan(
+            [&](const size_t len) {
+              return make_inverse_axis_plan(y_inv, Scheme::delay_even, Scheme::delay_odd, len,
+                                            lwt_2d_config::kStrip, 1);
+            },
+            H, 2U * strips, cores, budget, 64, /*single_wave=*/false);
+        rows = pick_rows_plan(
+            [&](const uint32_t r) {
+              return make_inverse_axis_plan(x_inv, Scheme::delay_even, Scheme::delay_odd, W, 1, r);
+            },
+            H, cores, budget, /*inverse=*/true);
+        return rows && cols && rows->chunk_count == 1;
+      });
+  TT_FATAL(frame_sets != 0, "2D IDWT output {}x{} does not fit the per-core L1 frame budget", H, W);
   constexpr size_t expected_routes = executable_step_count<InverseScheme>() - 2U;
   TT_FATAL(rows->routes.size() == expected_routes && cols->routes.size() == expected_routes,
            "2D IDWT planner produced {}/{} routes, but the kernel ABI requires {}",
@@ -769,6 +790,7 @@ build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2D
   io.phase0 = std::move(*cols);
   io.phase1 = std::move(*rows);
   io.inverse = true;
+  io.frame_sets = frame_sets;
   const uint32_t items0 = 2U * strips * io.phase0.chunk_count;
   const uint32_t items1 = tt::div_up(H, io.phase1.rows);
   io.phase0_items = images * items0;
