@@ -11,6 +11,10 @@
     bit-identical to Blackhole in 11,642 of 11,644 cases.
   - Blackhole's compiled kernels are byte-identical before and after the fixes.
 
+- **Follow-up `0f93719`..`ebeed04` (section 10):** CI formatting and header-count fixes, 2D rows
+  up to ~254K samples wide (was 126,976), and the 2D `smooth` precision regression fixed. The
+  all-schemes pytest now passes on Wormhole, and 2D `smooth` is more accurate than `main`.
+
 The handoff asked for a report with no changes to `src/`. After the first results, the owner asked
 for Wormhole fixes that leave Blackhole unchanged. Sections 7 and 8 describe them.
 
@@ -227,8 +231,111 @@ Blackhole therefore runs exactly the code it ran before the fixes, and its basel
 
 ## 9. Not run, and why
 
-- `origin/main` on Wormhole (optional in the handoff): not needed. Each failure class was traced
-  to a cause in the flat-frame kernel and confirmed by its fix.
+- `origin/main` on Wormhole (optional in the handoff): not needed for sections 4–8. Each failure
+  class was traced to a cause in the flat-frame kernel and confirmed by its fix. It was later built
+  (`0cbe908`, same TT-Metal pin) as the reference for section 10.
 - n300: not available; this machine has one n150.
-- Blackhole hardware: not available; see section 8.
+- Blackhole hardware: not available; see sections 8 and 10.4.
 - C++ planner gtests: host-only and architecture-independent, as the handoff notes.
+
+## 10. Follow-up fixes
+
+| Commit | Change |
+|---|---|
+| `0f93719` | `cmake/TTMetal.cmake` reformatted: CI's `cmake-format --check` step failed on it (since ec12822) |
+| `ea07312` | `test_package_initializes_root_and_canonical_reinitialization` expects the 116 packaged headers; CI runs it in the installed-package step |
+| `a7b5d47` | 2D rows too wide for two frame sets run with one |
+| `55a0cf8` | 2D `smooth` y extension from row-transformed input differences |
+| `ebeed04` | Exact integer subtraction for those differences when sign and exponent match |
+
+All timings below are host wall time per synchronized call, median of 10 after 2 warm-up calls, on
+this n150. They are not device time.
+
+### 10.1 Wide 2D rows
+
+Rows wider than 126,976 samples were rejected with a TT_FATAL in both directions, where `main`
+runs them. The row pass keeps a whole row in one core's L1. Two frame sets share a CB of at most
+65,535 16-byte pages, so each set gets 512 KB. The planner now tries two sets and falls back to one
+set, which stops overlapping one chunk's I/O with the previous chunk's compute. Shapes that fit two
+sets keep their plan. Widths up to at least 253,952 now run; wider rows need x-chunking (not done).
+
+| `bior3.9` `symmetric` | flat, forward / inverse (ms) | `main`, forward / inverse (ms) |
+|---|---|---|
+| 32×126,976, two sets | 3.33 / 2.62 | 26.84 / 12.81 |
+| 32×126,976, one set forced | 3.86 / 2.90 | — |
+| 1024×126,976, two sets / one set forced | 36.73 / 34.27, 40.03 / 39.10 | 377.22 / 255.83 |
+| 256×129,024 (one set) | 12.79 / 10.63 | 130.08 / 71.70 |
+| 1024×245,760 (one set) | 89.17 / 81.79 | 718.60 / 491.08 |
+
+One set costs 6–16% where two sets fit, so it is used only where they do not. Output matches
+PyWavelets (LL 2.1e-6, round trip 7.2e-7). Test: `test_lwt_ilwt_2d_rows_wider_than_two_frame_sets`.
+
+### 10.2 2D `smooth` precision
+
+**Symptom.** On Wormhole as on Blackhole, `test_all_discrete_schemes_forward_inverse_precision_2d
+[smooth]` had 14 schemes over the allowance (LH band), with errors 3.2–46.5× those of `main` on the
+same board. `main` has 0 of 525 over. In `symmetric` the two are on par.
+
+**Cause.** The column pass formed each `smooth` y extension row as `L0 + k·(L0 − L1)` from rows
+that the row pass had already transformed. Their FP32 rounding errors grow with k, up to about 100
+for coif17. `main` extends y on the input, before the row transform. A NumPy model (FP32 PyWavelets
+row transform, coif17, test input) gives a maximum extension-row error of 6.2e-4 for that method,
+5.4e-6 for `main`'s, and 3.3e-6 for the fix.
+
+**Fix.** For `smooth` the row pass also transforms `x[0] − x[1]` and `x[H−1] − x[H−2]`: two extra
+pass-0 rows per image, stored as intermediate rows H and H+1. The column pass extends with
+`edge + k·D`. The data-movement RISC-V cores have no FPU. `ebeed04` subtracts exactly in integer
+arithmetic when sign and exponent match (Sterbenz), and uses soft-float otherwise. A fuzz test of
+4×10⁸ pairs against IEEE subtraction found 0 mismatches. Device outputs are bit-identical to
+`55a0cf8` on 128 test arrays.
+
+**Results (`ebeed04`).**
+- All-schemes pytest, 2D `smooth`: 0 of 525 over the allowance (was 14). The worst case uses 0.23 of
+  its allowance; `main`'s uses 0.52. The geometric mean of the error ratio against `main` is:
+  - LL 0.84×, LH 0.31× and HH 0.75×;
+  - HL 1.69×. HL is about 2× `main` in `symmetric` too, so it is not specific to `smooth`.
+- Sweeps ([diff-schemes-ebeed04.txt](diff-schemes-ebeed04.txt),
+  [diff-all-ebeed04.txt](diff-all-ebeed04.txt)): only 2D `smooth` forward cases changed. The other
+  9,967 + 1,463 cases are bit-identical to the run before these fixes. `schemes`: 10,023 pass /
+  153 fail (was 10,019 / 157); 5 improved and 1 regressed. The regressed case is 2D coif10 `smooth`
+  515×517 forward: 1.96e-5 → 2.57e-5 against a tolerance of 2.10e-5, where `main` gives 5.72e-4.
+- The remaining `smooth` failures are in random-input sweep cases:
+  - 1D: the same errors on `main`.
+  - 2D: the 14 long schemes, where `main`'s errors are 7–47× larger. `main` fails 128 2D `smooth`
+    cases and flat fails 48 ([main-wormhole-smooth-schemes.jsonl.gz](main-wormhole-smooth-schemes.jsonl.gz)).
+- Pytest: 98 passed, 2 failed (the installed-wheel tests a dev build cannot pass), 3 skipped
+  ([logs/pytest-wormhole-ebeed04.txt](logs/pytest-wormhole-ebeed04.txt); 60 s with a warm JIT cache).
+
+`smooth` forward speed, before (`a7b5d47`) → after (`ebeed04`), in ms:
+
+| Wavelet | 33×35 | 130×97 | 512² | 2048² | 4096² | 64×129,024 |
+|---|---|---|---|---|---|---|
+| `bior3.9` | 0.53 → 0.36 | 0.39 → 0.31 | 0.73 → 0.66 | 2.32 → 2.34 | 5.44 → 5.81 | 37.83 → 41.69 |
+| `coif17` | — | — | 2.67 → 2.70 | — | 17.30 → 16.37 | 317.51 → 229.02 |
+
+The inverse and every other mode are unaffected.
+
+### 10.3 Remaining
+
+- Rows wider than ~254K: x-chunking in the 2D row pass.
+- Column-pass extension for `smooth`, `antireflect` and `antisymmetric` costs one NoC round trip
+  and soft-float work per extension row. This is slow for wide images with long filters: coif17
+  `smooth` 64×129,024 forward takes 229 ms, where `bior3.9` `symmetric` 256×129,024 takes 12.8 ms.
+  This predates these fixes.
+
+### 10.4 Blackhole
+
+No Blackhole board was available. [bh_mock_compile.py](bh_mock_compile.py) opens a mock P150 cluster
+(`TT_METAL_MOCK_CLUSTER_DESC_PATH`), where the production TT-Metal JIT builds every program for
+Blackhole without running it. All 60 kernel images build for 8 modes × `haar`, `bior3.9`,
+`coif17`, 1D and 2D, forward and inverse. The loaded images (`objcopy -O binary`) compare as
+follows between `155593f` and `ebeed04`
+([logs/blackhole-mock-compile.txt](logs/blackhole-mock-compile.txt)):
+- Identical: all 36 compute images, the 1D reader and writer, and the 2D inverse reader and writer.
+  This confirms section 8 with the real JIT.
+- Different: the 2D forward reader (8 mode variants) and the 2D forward writer, which these commits
+  change. That code is architecture-neutral NoC and integer code. Blackhole's L1 data cache is off
+  by default, and the new reads run with it off.
+
+The `smooth` fix and the wide-row change still need a Blackhole pytest and sweep run before a
+release.

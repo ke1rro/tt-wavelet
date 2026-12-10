@@ -1,0 +1,17 @@
+baseline 10176 cases, candidate 10176 (0 not in baseline): 1 regressed, 5 improved
+
+Regressed:
+
+| case | baseline | candidate | message |
+|---|---|---|---|
+| 2d coif10 smooth [515, 517] forward | pass 1.96e-05 | fail 2.57e-05 |  |
+
+Improved:
+
+| case | baseline | candidate | message |
+|---|---|---|---|
+| 2d coif11 smooth [130, 97] forward | fail 3.43e-05 | pass 2.04e-05 |  |
+| 2d coif11 smooth [515, 517] forward | fail 2.20e-05 | pass 1.82e-05 |  |
+| 2d coif14 smooth [515, 517] forward | fail 2.17e-05 | pass 1.66e-05 |  |
+| 2d db36 smooth [130, 97] forward | fail 2.32e-05 | pass 1.93e-05 |  |
+| 2d db36 smooth [515, 517] forward | fail 2.76e-05 | pass 1.94e-05 |  |

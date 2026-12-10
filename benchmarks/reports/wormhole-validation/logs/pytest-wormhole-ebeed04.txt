@@ -1,0 +1,8 @@
+# pytest tests/python on Wormhole n150, dev build of ebeed04, 2026-12-10
+# command: python -m pytest tests/python -q -rs -p no:cacheprovider --strict-markers
+_________________ test_installed_metadata_types_and_ownership __________________
+_______________________ test_installed_extension_runpath _______________________
+SKIPPED [1] tests/python/test_installed_wheel.py:214: The official provider does not expose upstream Wavelet
+SKIPPED [1] tests/python/test_runtime_resources.py:103: This raw-module diagnostic requires the relocatable build
+SKIPPED [1] tests/python/test_wheel_package.py:28: Set TT_WAVELET_WHEEL to the candidate wheel
+2 failed, 98 passed, 3 skipped in 60.43s (0:01:00)
