@@ -45,7 +45,7 @@ def test_package_initializes_root_and_canonical_reinitialization(tmp_path):
         list(pool.map(lambda _: native._set_resource_root(str(alias)), range(32)))
     assert Path(native._get_resource_root()) == root
     assert (
-        len(list(root.rglob("*.hpp"))) == 115
+        len(list(root.rglob("*.hpp"))) == 116
     )  # Generated and shared/primitives/protocol/planner headers
     # Other resources are three SFPI .h files and five kernel .cpp files.
     assert len(list(root.rglob("*.h"))) == 3
