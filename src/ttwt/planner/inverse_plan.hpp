@@ -45,17 +45,6 @@ struct IlwtChunkPlan {
   double dependency_overhead{0.0};
 };
 
-struct IlwtExecutionPlan {
-  LiftingInversePlan full_plan{};
-  std::vector<IlwtChunkPlan> chunks;
-  uint32_t output_groups_per_chunk{0};
-  uint32_t workspace_elements{0};
-  uint32_t max_workspace_elements{0};
-  double max_dependency_overhead{0.0};
-  bool final_interleave_direct{false};
-  WorkspaceLayout workspace_layout{WorkspaceLayout::kRowMajor};
-};
-
 namespace inverse_detail {
 
 using RequiredStreams = execution_detail::RequiredStreams;
@@ -349,32 +338,6 @@ propagate_requirements(const LiftingForwardPlan &plan, const IndexInterval targe
   };
 }
 
-[[nodiscard]] inline std::vector<IlwtChunkPlan> build_chunks(const LiftingInversePlan &plan,
-                                                             const uint32_t requested_chunk_count) {
-  TT_FATAL(requested_chunk_count > 0, "ILWT chunk count must be non-zero");
-  constexpr size_t output_group_elements = 2 * device_protocol::kLwtGroupOutputElements;
-  const size_t output_group_count =
-      std::max(tt::div_up(plan.original_length, output_group_elements), size_t{1});
-  const size_t chunk_count =
-      std::min(static_cast<size_t>(requested_chunk_count), output_group_count);
-  const size_t base_groups = output_group_count / chunk_count;
-  const size_t extra_groups = output_group_count % chunk_count;
-
-  std::vector<IlwtChunkPlan> chunks;
-  chunks.reserve(chunk_count);
-  size_t group_begin = 0;
-  for (size_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
-    const size_t group_count = base_groups + (chunk_index < extra_groups ? 1 : 0);
-    const size_t begin = group_begin * output_group_elements;
-    const size_t end =
-        std::min((group_begin + group_count) * output_group_elements, plan.original_length);
-    chunks.push_back(build_chunk(plan, IndexInterval{.begin = begin, .end = end}));
-    group_begin += group_count;
-  }
-  TT_FATAL(group_begin == output_group_count, "ILWT chunks do not cover every output group");
-  return chunks;
-}
-
 } // namespace inverse_detail
 
 template <typename Scheme>
@@ -400,96 +363,6 @@ make_inverse_lifting_plan(const size_t original_length, const size_t coefficient
       .forward_trace = std::move(trace),
       .original_length = original_length,
       .coefficient_length = coefficient_length,
-  };
-}
-
-[[nodiscard]] inline IlwtExecutionPlan make_ilwt_execution_plan(
-    LiftingInversePlan full_plan, const uint32_t core_limit, const uint32_t l1_signal_budget_bytes,
-    const WorkspaceLayout workspace_layout, const bool final_interleave_direct) {
-  TT_FATAL(core_limit > 0, "ILWT requires at least one worker core");
-  TT_FATAL(l1_signal_budget_bytes >=
-               device_protocol::kLwtWorkspaceSlotCount * device_protocol::kStickBytes,
-           "ILWT L1 budget is too small");
-
-  constexpr size_t output_group_elements = 2 * device_protocol::kLwtGroupOutputElements;
-  const uint32_t final_group_count = static_cast<uint32_t>(
-      std::max(tt::div_up(full_plan.original_length, output_group_elements), size_t{1}));
-  uint32_t chunk_count = std::min(final_group_count, core_limit);
-  std::vector<IlwtChunkPlan> chunks;
-  uint32_t workspace_elements = 0;
-  uint32_t max_workspace_elements = 0;
-
-  const auto build_candidate = [&](const uint32_t candidate_chunk_count) {
-    auto candidate_chunks = inverse_detail::build_chunks(full_plan, candidate_chunk_count);
-    size_t candidate_max_workspace_elements = 0;
-    for (const auto &chunk : candidate_chunks) {
-      candidate_max_workspace_elements =
-          std::max(candidate_max_workspace_elements, chunk.max_workspace_elements);
-    }
-    const size_t workspace_alignment =
-        workspace_layout == WorkspaceLayout::kTileNative
-            ? static_cast<size_t>(device_protocol::kLwtGroupOutputElements)
-            : static_cast<size_t>(kStickWidth);
-    const size_t aligned_workspace =
-        tt::round_up(candidate_max_workspace_elements, workspace_alignment);
-    TT_FATAL(aligned_workspace > 0 &&
-                 aligned_workspace <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()),
-             "ILWT workspace length {} is invalid", aligned_workspace);
-    return std::tuple{std::move(candidate_chunks), static_cast<uint32_t>(aligned_workspace),
-                      static_cast<uint32_t>(candidate_max_workspace_elements)};
-  };
-
-  for (;;) {
-    auto candidate = build_candidate(chunk_count);
-    chunks = std::move(std::get<0>(candidate));
-    workspace_elements = std::get<1>(candidate);
-    max_workspace_elements = std::get<2>(candidate);
-    const uint64_t workspace_bytes_per_core =
-        uint64_t{device_protocol::kLwtWorkspaceSlotCount} * workspace_elements * sizeof(float);
-    if (workspace_bytes_per_core <= l1_signal_budget_bytes) {
-      break;
-    }
-    TT_FATAL(chunk_count < final_group_count,
-             "One-group ILWT workspace requires {} bytes/core, exceeding the {}-byte L1 budget",
-             workspace_bytes_per_core, l1_signal_budget_bytes);
-    chunk_count = static_cast<uint32_t>(
-        std::min(static_cast<uint64_t>(final_group_count), uint64_t{2} * chunk_count));
-  }
-
-  const uint32_t groups_per_chunk =
-      static_cast<uint32_t>(tt::div_up(static_cast<size_t>(final_group_count), chunks.size()));
-  const auto max_dependency = std::max_element(
-      chunks.begin(), chunks.end(), [](const IlwtChunkPlan &lhs, const IlwtChunkPlan &rhs) {
-        return lhs.dependency_overhead < rhs.dependency_overhead;
-      });
-  for (const auto &chunk : chunks) {
-    TT_FATAL(!chunk.routes.empty(), "ILWT requires at least one inverse predict/update route");
-    if (final_interleave_direct) {
-      const auto &final_route = chunk.routes.back();
-      TT_FATAL(is_predict_update_step(final_route.type),
-               "Direct ILWT interleave requires the final inverse route to be predict/update");
-      const bool updates_even = final_route.type == StepType::kUpdate;
-      const StreamRef final_stream = updates_even ? chunk.final_even : chunk.final_odd;
-      const size_t final_offset =
-          updates_even ? chunk.final_even_offset_elements : chunk.final_odd_offset_elements;
-      const size_t reconstructed_length =
-          updates_even ? chunk.reconstructed_even.length() : chunk.reconstructed_odd.length();
-      TT_FATAL(final_stream.slot == final_route.output.slot && final_offset == 0 &&
-                   reconstructed_length == final_route.output_length,
-               "Direct ILWT interleave requires the final route to produce the complete "
-               "reconstructed split stream");
-    }
-  }
-
-  return IlwtExecutionPlan{
-      .full_plan = std::move(full_plan),
-      .chunks = std::move(chunks),
-      .output_groups_per_chunk = groups_per_chunk,
-      .workspace_elements = workspace_elements,
-      .max_workspace_elements = max_workspace_elements,
-      .max_dependency_overhead = max_dependency->dependency_overhead,
-      .final_interleave_direct = final_interleave_direct,
-      .workspace_layout = workspace_layout,
   };
 }
 

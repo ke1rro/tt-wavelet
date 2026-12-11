@@ -26,13 +26,13 @@
 #include "tt-metalium/tensor_accessor_args.hpp"
 #include "tt-metalium/tile.hpp"
 #include "tt-metalium/workload_descriptor.hpp"
+#include "ttwt/common/tiling_2d.hpp"
 #include "ttwt/common/wavelet_host.hpp"
 #include "ttwt/device/wavelet_program_utils.hpp"
 #include "ttwt/device/wavelet_tensor_validation.hpp"
 #include "ttwt/generated/wavelet_schemes/scheme_dispatch.hpp"
-#include "ttwt/planner/inverse_plan_2d.hpp"
+#include "ttwt/device/protocol/lwt_2d_config.hpp"
 #include "ttwt/planner/plan_2d.hpp"
-#include "ttwt/planner/policy.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttwt/runtime_resources.hpp"
 
@@ -49,39 +49,9 @@ using wavelet_tensor_validation::validate_output_memory_config;
 namespace {
 
 constexpr tt::DataFormat kDataFormat = tt::DataFormat::Float32;
-constexpr uint32_t kTileBytes = device_protocol::kLwt2DFullTileBytes;
-constexpr uint32_t kSource0Cb = tt::CBIndex::c_0;
-constexpr uint32_t kSource1Cb = tt::CBIndex::c_1;
-constexpr uint32_t kBaseCb = tt::CBIndex::c_2;
-constexpr uint32_t kSyncCb = tt::CBIndex::c_3;
-constexpr uint32_t kReaderChunkConfigCb = tt::CBIndex::c_4;
-constexpr uint32_t kWriterBandConfigCb = tt::CBIndex::c_7;
-constexpr uint32_t kNocScratchCb = tt::CBIndex::c_8;
-constexpr uint32_t kRouteZeroCb = tt::CBIndex::c_9;
-constexpr uint32_t kOutputCb = tt::CBIndex::c_16;
-constexpr uint32_t kTileBuffering = 2;
-constexpr uint32_t kConfigNocAlignmentBytes = 64;
-
-constexpr const char *kReaderKernel = "dataflow/lwt_2d_reader.cpp";
-constexpr const char *kComputeKernel = "compute/lwt_2d_compute.cpp";
-constexpr const char *kWriterKernel = "dataflow/lwt_2d_writer.cpp";
-
-[[nodiscard]] constexpr uint32_t split_scratch_tile_count(const BoundaryMode boundary_mode,
-                                                          const bool inverse) {
-  return !inverse && boundary_mode == BoundaryMode::kSymmetric
-             ? device_protocol::kLwt2DSymmetricSplitScratchTileCount
-             : device_protocol::kLwt2DSplitScratchTileCount;
-}
-
-struct WorkingBuffers2D {
-  std::array<uint32_t, device_protocol::kLwt2DPlaneCount> plane_tile_counts{};
-  std::array<tt::tt_metal::Buffer *, device_protocol::kLwt2DBandCount> outputs{};
-  std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> chunk_config;
-  std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> route_config;
-  std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> band_config;
-  std::vector<tt::tt_metal::CoreCoord> cores;
-};
-
+constexpr uint32_t kTileBytes = kTileHeight2D * kTileWidth2D * sizeof(float);
+constexpr size_t kTensixRuntimeArgWordLimit = 4096;
+constexpr size_t kTensixReservedRuntimeArgWords = 2;
 struct Logical2DShape {
   uint32_t batch_count{1};
   uint32_t height{0};
@@ -125,24 +95,6 @@ struct Logical2DShape {
                      "2D wavelet tiles per batch item");
 }
 
-[[nodiscard]] uint32_t noc_scratch_tile_count(const BoundaryMode boundary_mode, const bool inverse,
-                                              const size_t route_count) {
-  TT_FATAL(route_count <= std::numeric_limits<size_t>::max() /
-                              (2 * device_protocol::kLwt2DRouteConfigPageBytes),
-           "2D route-config scratch size overflows size_t");
-  const size_t route_config_bytes = route_count * device_protocol::kLwt2DRouteConfigPageBytes;
-  const size_t route_config_tile_count =
-      tt::div_up(2 * route_config_bytes, static_cast<size_t>(kTileBytes));
-  const size_t tile_count =
-      std::max(static_cast<size_t>(split_scratch_tile_count(boundary_mode, inverse)),
-               route_config_tile_count);
-  TT_FATAL(tile_count <= device_protocol::kLwt2DSplitScratchTileCount,
-           "2D route descriptors require {} scratch tiles, exceeding the {}-tile accounted "
-           "split-scratch budget",
-           tile_count, device_protocol::kLwt2DSplitScratchTileCount);
-  return checked_u32(tile_count, "2D NoC scratch tile count");
-}
-
 void add_cb(tt::tt_metal::ProgramDescriptor &descriptor, const tt::tt_metal::CoreRangeSet &cores,
             const uint32_t cb, const uint32_t pages, const uint32_t page_bytes, const bool tile) {
   descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
@@ -156,295 +108,6 @@ void add_cb(tt::tt_metal::ProgramDescriptor &descriptor, const tt::tt_metal::Cor
       }}},
   });
 }
-
-[[nodiscard]] uint32_t route_tile_count(const Lwt2DRoutePlan &route) {
-  if (route.output.empty()) {
-    return 0;
-  }
-  const size_t height =
-      plan_2d_detail::aligned_interval_span(route.output.y, kTileHeight2D, "2D route tile height");
-  const size_t width =
-      plan_2d_detail::aligned_interval_span(route.output.x, kTileWidth2D, "2D route tile width");
-  return checked_u32((height / kTileHeight2D) * (width / kTileWidth2D), "2D route tile count");
-}
-
-template <typename Plan>
-[[nodiscard]] std::vector<uint32_t> build_plane_args(const WorkingBuffers2D &buffers,
-                                                     const Plan &plan) {
-  std::vector<uint32_t> args(2 * device_protocol::kLwt2DPlaneCount, 0);
-  uint32_t plane_offset = 0;
-  for (size_t slot = 0; slot < buffers.plane_tile_counts.size(); ++slot) {
-    args[slot] = plane_offset;
-    args[device_protocol::kLwt2DPlaneCount + slot] =
-        plan.allocated_plane_widths_elements[slot] / kTileWidth2D;
-    TT_FATAL(buffers.plane_tile_counts[slot] <=
-                 (std::numeric_limits<uint32_t>::max() - plane_offset) / kTileBytes,
-             "2D workspace plane offsets overflow uint32_t");
-    plane_offset += buffers.plane_tile_counts[slot] * kTileBytes;
-  }
-  return args;
-}
-
-[[nodiscard]] tt::tt_metal::KernelDescriptor::RTArgList
-reader_args(const tt::tt_metal::Buffer &input, const Lwt2DExecutionPlan &plan,
-            const WorkingBuffers2D &buffers, const CoreChunkWork &work,
-            const uint32_t chunks_per_sample, const uint32_t input_tiles_per_sample) {
-  tt::tt_metal::KernelDescriptor::RTArgList args;
-  args.push_back(const_cast<tt::tt_metal::Buffer *>(&input));
-  args.append({
-      checked_u32(plan.input_height, "2D input height"),
-      checked_u32(plan.input_width, "2D input width"),
-      checked_u32(plan.tiling.input.storage.width / kTileWidth2D, "2D input tile columns"),
-      plan.y_plan.preprocess_layout.pad_config.left,
-      plan.x_plan.preprocess_layout.pad_config.left,
-  });
-  args.append(build_plane_args(buffers, plan));
-  args.push_back(static_cast<uint32_t>(buffers.chunk_config->get_backing_buffer()->address()));
-  args.push_back(static_cast<uint32_t>(buffers.route_config->get_backing_buffer()->address()));
-  args.push_back(work.chunk_begin);
-  args.push_back(work.chunk_count);
-  args.push_back(checked_u32(plan.chunks.front().routes.size(), "2D route count"));
-  args.push_back(chunks_per_sample);
-  args.push_back(input_tiles_per_sample);
-  return args;
-}
-
-[[nodiscard]] tt::tt_metal::KernelDescriptor::RTArgList
-writer_args(const Lwt2DExecutionPlan &plan, const WorkingBuffers2D &buffers,
-            const CoreChunkWork &work, const uint32_t chunks_per_sample,
-            const uint32_t output_tiles_per_sample) {
-  tt::tt_metal::KernelDescriptor::RTArgList args;
-  args.append(build_plane_args(buffers, plan));
-  args.push_back(static_cast<uint32_t>(buffers.route_config->get_backing_buffer()->address()));
-  args.push_back(static_cast<uint32_t>(buffers.band_config->get_backing_buffer()->address()));
-  for (auto *output : buffers.outputs) {
-    args.push_back(output);
-  }
-  args.push_back(
-      checked_u32(plan.tiling.band.storage.width / kTileWidth2D, "2D band tile columns"));
-  args.push_back(work.chunk_begin);
-  args.push_back(work.chunk_count);
-  args.push_back(checked_u32(plan.chunks.front().routes.size(), "2D route count"));
-  args.push_back(chunks_per_sample);
-  args.push_back(output_tiles_per_sample);
-  return args;
-}
-
-[[nodiscard]] uint32_t encoded_i32(const int64_t value, const char *label) {
-  TT_FATAL(value >= std::numeric_limits<int32_t>::min() &&
-               value <= std::numeric_limits<int32_t>::max(),
-           "{} exceeds int32_t", label);
-  return static_cast<uint32_t>(static_cast<int32_t>(value));
-}
-
-[[nodiscard]] tt::tt_metal::KernelDescriptor::RTArgList inverse_reader_args(
-    const std::array<const tt::tt_metal::Buffer *, device_protocol::kLwt2DBandCount> &bands,
-    const Ilwt2DExecutionPlan &plan, const WorkingBuffers2D &buffers, const CoreChunkWork &work,
-    const uint32_t chunks_per_sample, const uint32_t input_tiles_per_sample) {
-  const auto &y_forward = plan.y_plan.forward_trace;
-  const auto &x_forward = plan.x_plan.forward_trace;
-  const int64_t y_canonical_start =
-      static_cast<int64_t>(y_forward.preprocess_layout.pad_config.left + 1) / 2;
-  const int64_t x_canonical_start =
-      static_cast<int64_t>(x_forward.preprocess_layout.pad_config.left + 1) / 2;
-  tt::tt_metal::KernelDescriptor::RTArgList args;
-  for (const auto *band : bands) {
-    args.push_back(const_cast<tt::tt_metal::Buffer *>(band));
-  }
-  args.push_back(checked_u32(plan.band_height, "2D ILWT band height"));
-  args.push_back(checked_u32(plan.band_width, "2D ILWT band width"));
-  args.push_back(
-      checked_u32(plan.tiling.band.storage.width / kTileWidth2D, "2D ILWT band tile columns"));
-  args.push_back(
-      encoded_i32(y_canonical_start - y_forward.final_even_shift, "2D ILWT y-even offset"));
-  args.push_back(
-      encoded_i32(y_canonical_start - y_forward.final_odd_shift, "2D ILWT y-odd offset"));
-  args.push_back(
-      encoded_i32(x_canonical_start - x_forward.final_even_shift, "2D ILWT x-even offset"));
-  args.push_back(
-      encoded_i32(x_canonical_start - x_forward.final_odd_shift, "2D ILWT x-odd offset"));
-  args.append(build_plane_args(buffers, plan));
-  args.push_back(static_cast<uint32_t>(buffers.chunk_config->get_backing_buffer()->address()));
-  args.push_back(static_cast<uint32_t>(buffers.route_config->get_backing_buffer()->address()));
-  args.push_back(work.chunk_begin);
-  args.push_back(work.chunk_count);
-  args.push_back(checked_u32(plan.chunks.front().routes.size(), "2D ILWT route count"));
-  args.push_back(chunks_per_sample);
-  args.push_back(input_tiles_per_sample);
-  return args;
-}
-
-[[nodiscard]] tt::tt_metal::KernelDescriptor::RTArgList
-inverse_writer_args(const Ilwt2DExecutionPlan &plan, const WorkingBuffers2D &buffers,
-                    const CoreChunkWork &work, const uint32_t chunks_per_sample,
-                    const uint32_t output_tiles_per_sample) {
-  tt::tt_metal::KernelDescriptor::RTArgList args;
-  args.append(build_plane_args(buffers, plan));
-  args.push_back(static_cast<uint32_t>(buffers.route_config->get_backing_buffer()->address()));
-  args.push_back(static_cast<uint32_t>(buffers.band_config->get_backing_buffer()->address()));
-  args.push_back(buffers.outputs[0]);
-  args.push_back(
-      checked_u32(plan.tiling.input.storage.width / kTileWidth2D, "2D ILWT output tile columns"));
-  args.push_back(work.chunk_begin);
-  args.push_back(work.chunk_count);
-  args.push_back(checked_u32(plan.chunks.front().routes.size(), "2D ILWT route count"));
-  args.push_back(plan.y_plan.forward_trace.preprocess_layout.pad_config.left);
-  args.push_back(plan.x_plan.forward_trace.preprocess_layout.pad_config.left);
-  args.push_back(chunks_per_sample);
-  args.push_back(output_tiles_per_sample);
-  return args;
-}
-
-template <typename Plan>
-[[nodiscard]] std::vector<uint32_t> compute_args(const Plan &plan, const CoreChunkWork &work) {
-  const size_t route_count = plan.chunks.front().routes.size();
-  const size_t packed_words_per_chunk = tt::div_up(route_count, static_cast<size_t>(4));
-  std::vector<uint32_t> args;
-  args.reserve(1 + static_cast<size_t>(work.chunk_count) * packed_words_per_chunk);
-  args.push_back(work.chunk_count);
-  for (uint32_t local_chunk = 0; local_chunk < work.chunk_count; ++local_chunk) {
-    const Lwt2DChunkPlan &chunk =
-        plan.chunks[(work.chunk_begin + local_chunk) % plan.chunks.size()];
-    for (size_t route_begin = 0; route_begin < route_count; route_begin += 4) {
-      uint32_t packed_counts = 0;
-      const size_t route_end = std::min(route_begin + 4, route_count);
-      for (size_t route_index = route_begin; route_index < route_end; ++route_index) {
-        const uint32_t count = route_tile_count(chunk.routes[route_index]);
-        TT_FATAL(count <= std::numeric_limits<uint8_t>::max(),
-                 "2D route tile count {} exceeds packed uint8", count);
-        packed_counts |= count << (8 * (route_index - route_begin));
-      }
-      args.push_back(packed_counts);
-    }
-  }
-  return args;
-}
-
-[[nodiscard]] tt::tt_metal::ProgramDescriptor create_program_descriptor(
-    const tt::tt_metal::CoreRangeSet &cores,
-    const std::array<const tt::tt_metal::Buffer *, device_protocol::kLwt2DBandCount> &inputs,
-    const WorkingBuffers2D &buffers, const char *compute_scheme_header,
-    const char *compute_scheme_type, const BoundaryMode boundary_mode, const bool inverse,
-    const uint32_t scratch_tile_count) {
-  tt::tt_metal::ProgramDescriptor descriptor;
-  const uint32_t scratch_bytes = scratch_tile_count * kTileBytes;
-  uint32_t workspace_tiles = 0;
-  for (const uint32_t plane_tiles : buffers.plane_tile_counts) {
-    TT_FATAL(plane_tiles <= std::numeric_limits<uint32_t>::max() - workspace_tiles,
-             "2D workspace tile count overflows uint32_t");
-    workspace_tiles += plane_tiles;
-  }
-  add_cb(descriptor, cores, kSource0Cb, kTileBuffering, kTileBytes, true);
-  add_cb(descriptor, cores, kSource1Cb, kTileBuffering, kTileBytes, true);
-  add_cb(descriptor, cores, kBaseCb, kTileBuffering, kTileBytes, true);
-  add_cb(descriptor, cores, kOutputCb, kTileBuffering, kTileBytes, true);
-  add_cb(descriptor, cores, kSyncCb, 1, kConfigNocAlignmentBytes, false);
-  add_cb(descriptor, cores, kReaderChunkConfigCb, 1, device_protocol::kLwt2DChunkConfigPageBytes,
-         false);
-  add_cb(descriptor, cores, kWriterBandConfigCb, 1, device_protocol::kLwt2DBandConfigPageBytes,
-         false);
-  add_cb(descriptor, cores, kNocScratchCb, scratch_tile_count, kTileBytes, true);
-  add_cb(descriptor, cores, kRouteZeroCb, 1, kTileBytes, true);
-  add_cb(descriptor, cores, device_protocol::kLwt2DWorkspaceCb, workspace_tiles, kTileBytes, true);
-  std::vector<uint32_t> reader_compile_args = {
-      kSource0Cb, kSource1Cb, kBaseCb, kSyncCb, kReaderChunkConfigCb, kNocScratchCb, kRouteZeroCb,
-  };
-  if (inverse) {
-    for (const auto *input : inputs) {
-      TT_FATAL(input != nullptr, "2D ILWT input buffer must be allocated");
-      tt::tt_metal::TensorAccessorArgs(*input).append_to(reader_compile_args);
-    }
-  } else {
-    TT_FATAL(inputs.front() != nullptr, "2D LWT input buffer must be allocated");
-    tt::tt_metal::TensorAccessorArgs(*inputs.front()).append_to(reader_compile_args);
-  }
-  tt::tt_metal::TensorAccessorArgs(*buffers.chunk_config->get_backing_buffer())
-      .append_to(reader_compile_args);
-  tt::tt_metal::TensorAccessorArgs(*buffers.route_config->get_backing_buffer())
-      .append_to(reader_compile_args);
-  if (!inverse) {
-    reader_compile_args.push_back(static_cast<uint32_t>(boundary_mode));
-  }
-  tt::tt_metal::KernelDescriptor::Defines reader_defines;
-  if (inverse) {
-    reader_defines.emplace_back("ILWT_2D", "1");
-  }
-  tt::tt_metal::KernelDescriptor reader_descriptor;
-  reader_descriptor.kernel_source = ttwt::detail::runtime_resources::kernel_path(kReaderKernel);
-  reader_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-  add_runtime_resource_include_path(reader_descriptor);
-  reader_descriptor.core_ranges = cores;
-  reader_descriptor.compile_time_args = std::move(reader_compile_args);
-  reader_descriptor.defines = std::move(reader_defines);
-  reader_descriptor.config = tt::tt_metal::ReaderConfigDescriptor{};
-
-  std::vector<uint32_t> writer_compile_args = {
-      kOutputCb,
-      kSyncCb,
-      kWriterBandConfigCb,
-      kNocScratchCb,
-  };
-  tt::tt_metal::TensorAccessorArgs(*buffers.route_config->get_backing_buffer())
-      .append_to(writer_compile_args);
-  tt::tt_metal::TensorAccessorArgs(*buffers.band_config->get_backing_buffer())
-      .append_to(writer_compile_args);
-  tt::tt_metal::TensorAccessorArgs(*buffers.outputs.front()).append_to(writer_compile_args);
-  writer_compile_args.push_back(scratch_bytes);
-  tt::tt_metal::KernelDescriptor::Defines writer_defines;
-  if (inverse) {
-    writer_defines.emplace_back("ILWT_2D", "1");
-  }
-  tt::tt_metal::KernelDescriptor writer_descriptor;
-  writer_descriptor.kernel_source = ttwt::detail::runtime_resources::kernel_path(kWriterKernel);
-  writer_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-  add_runtime_resource_include_path(writer_descriptor);
-  writer_descriptor.core_ranges = cores;
-  writer_descriptor.compile_time_args = std::move(writer_compile_args);
-  writer_descriptor.defines = std::move(writer_defines);
-  writer_descriptor.config = tt::tt_metal::WriterConfigDescriptor{};
-
-  std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(NUM_CIRCULAR_BUFFERS,
-                                                           tt::tt_metal::UnpackToDestMode::Default);
-  unpack_modes[kSource0Cb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-  unpack_modes[kSource1Cb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-  unpack_modes[kBaseCb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-  tt::tt_metal::KernelDescriptor::Defines compute_defines;
-  if (inverse) {
-    compute_defines.emplace_back(
-        "ILWT_2D_SCHEME_HEADER",
-        ttwt::detail::runtime_resources::scheme_header(compute_scheme_header));
-    compute_defines.emplace_back("ILWT_2D_SCHEME_TYPE", compute_scheme_type);
-    compute_defines.emplace_back("ILWT_2D", "1");
-  } else {
-    compute_defines.emplace_back(
-        "LWT_2D_SCHEME_HEADER",
-        ttwt::detail::runtime_resources::scheme_header(compute_scheme_header));
-    compute_defines.emplace_back("LWT_2D_SCHEME_TYPE", compute_scheme_type);
-  }
-  tt::tt_metal::KernelDescriptor compute_descriptor;
-  compute_descriptor.kernel_source = ttwt::detail::runtime_resources::kernel_path(kComputeKernel);
-  compute_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-  compute_descriptor.core_ranges = cores;
-  compute_descriptor.compile_time_args = {kSource0Cb, kSource1Cb, kBaseCb, kOutputCb};
-  compute_descriptor.defines = std::move(compute_defines);
-  add_runtime_resource_include_path(compute_descriptor);
-  compute_descriptor.config = tt::tt_metal::ComputeConfigDescriptor{
-      .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
-      .fp32_dest_acc_en = true,
-      .unpack_to_dest_mode = unpack_modes,
-  };
-
-  descriptor.kernels.push_back(std::move(reader_descriptor));
-  descriptor.kernels.push_back(std::move(compute_descriptor));
-  descriptor.kernels.push_back(std::move(writer_descriptor));
-  return descriptor;
-}
-
-} // namespace
-
-namespace {
-
-constexpr uint32_t kL1SignalBudgetBytes2D = 768 * 1024;
 
 void validate_2d_tensor(const ttnn::Tensor &tensor, const char *tensor_name) {
   wavelet_tensor_validation::validate_device_tensor(tensor, tensor_name);
@@ -469,7 +132,6 @@ void validate_2d_tensor(const ttnn::Tensor &tensor, const char *tensor_name) {
   TT_FATAL(tensor.buffer()->size() >= required_bytes,
            "{} physical buffer has {} bytes but its padded tile shape requires {}", tensor_name,
            tensor.buffer()->size(), required_bytes);
-  static_cast<void>(make_architecture_policy(tensor.device()->arch()));
 }
 
 [[nodiscard]] tt::tt_metal::TensorSpec output_spec_2d(const Logical2DShape &input_shape,
@@ -493,247 +155,6 @@ void validate_preallocated_output_2d(const ttnn::Tensor &output,
                                                                     output_name);
   TT_FATAL(output.tensor_spec() == expected_spec,
            "{} tensor spec does not match the wavelet output specification", output_name);
-}
-
-template <typename Scheme>
-[[nodiscard]] Lwt2DExecutionPlan
-make_forward_plan_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const uint32_t height,
-                     const uint32_t width, const BoundaryMode boundary_mode,
-                     const uint32_t available_l1_bytes) {
-  const uint64_t l1_budget_bytes = std::min<uint64_t>(kL1SignalBudgetBytes2D, available_l1_bytes);
-  Lwt2DExecutionPlan plan = make_lwt_2d_execution_plan<Scheme>(
-      height, width,
-      wavelet_program_utils::worker_core_count(
-          mesh_device, "2D wavelet transforms require at least one worker core"),
-      l1_budget_bytes, boundary_mode, true, Lwt2DRouteDomainPolicy::kExact);
-  return plan;
-}
-
-template <typename Scheme>
-[[nodiscard]] Ilwt2DExecutionPlan
-make_inverse_plan_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const uint32_t height,
-                     const uint32_t width, const BoundaryMode boundary_mode,
-                     const uint32_t available_l1_bytes) {
-  const uint64_t l1_budget_bytes = std::min<uint64_t>(kL1SignalBudgetBytes2D, available_l1_bytes);
-  const ArchitecturePolicy architecture_policy = make_architecture_policy(mesh_device.arch());
-  Ilwt2DExecutionPlan plan = make_ilwt_2d_execution_plan<Scheme>(
-      height, width,
-      wavelet_program_utils::worker_core_count(
-          mesh_device, "2D wavelet transforms require at least one worker core"),
-      l1_budget_bytes, boundary_mode, architecture_policy.inverse_penalty_per_core);
-  return plan;
-}
-
-template <typename Plan>
-void bind_compute_args_2d(tt::tt_metal::KernelDescriptor &descriptor, const Plan &plan,
-                          const CoreChunkWork &core_work) {
-  tt::tt_metal::KernelDescriptor::RTArgList args;
-  args.append(compute_args(plan, core_work));
-  descriptor.emplace_runtime_args(core_work.core, args);
-}
-
-template <typename Scheme>
-[[nodiscard]] tt::tt_metal::WorkloadDescriptor build_forward_workload_2d(
-    const Lwt2DParams &operation_attributes, const Lwt2DInputs &tensor_args,
-    std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> &tensor_return_value,
-    const ttnn::MeshCoordinateRangeSet &tensor_coords) {
-  auto &mesh_device = *tensor_args.input.device();
-  const auto &input_buffer = *tensor_args.input.buffer();
-  const Logical2DShape input_shape = logical_2d_shape(tensor_args.input, "2D DWT input");
-  const std::array<const tt::tt_metal::Buffer *, device_protocol::kLwt2DBandCount> input_buffers = {
-      &input_buffer, &input_buffer, &input_buffer, &input_buffer};
-  Lwt2DExecutionPlan plan = make_forward_plan_2d<Scheme>(
-      mesh_device, input_shape.height, input_shape.width, operation_attributes.boundary_mode,
-      operation_attributes.available_l1_bytes);
-
-  const uint32_t chunks_per_sample = checked_u32(plan.chunks.size(), "2D LWT chunks per sample");
-  const uint32_t total_work_items =
-      checked_u32(static_cast<size_t>(chunks_per_sample) * input_shape.batch_count,
-                  "2D LWT total batch work items");
-  std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
-      mesh_device,
-      std::min(wavelet_program_utils::worker_core_count(
-                   mesh_device, "2D wavelet transforms require at least one worker core"),
-               total_work_items),
-      "2D LWT active core count exceeds the worker grid");
-  tt::tt_metal::WorkloadDescriptor workload;
-  constexpr size_t expected_route_count = 4U * Scheme::num_steps;
-  for (const auto &chunk : plan.chunks) {
-    TT_FATAL(chunk.routes.size() == expected_route_count,
-             "2D DWT planner produced {} routes, but the kernel ABI requires {}",
-             chunk.routes.size(), expected_route_count);
-  }
-  const size_t route_count = plan.chunks.front().routes.size();
-  const uint32_t scratch_tile_count =
-      noc_scratch_tile_count(operation_attributes.boundary_mode, false, route_count);
-  const size_t config_capacity = static_cast<size_t>(scratch_tile_count) * kTileBytes / 2;
-  TT_FATAL(
-      route_count * device_protocol::kLwt2DRouteConfigPageBytes <= config_capacity,
-      "2D LWT {} route descriptors require {} bytes, exceeding the {}-byte per-RISC preload region",
-      route_count, route_count * device_protocol::kLwt2DRouteConfigPageBytes, config_capacity);
-
-  auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunks.size(), device_protocol::kLwt2DChunkConfigPageBytes,
-      build_lwt_2d_chunk_config_words(plan), workload, "2D wavelet metadata");
-  auto route_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunks.size() * route_count, device_protocol::kLwt2DRouteConfigPageBytes,
-      build_lwt_2d_route_config_words(plan), workload, "2D wavelet metadata");
-  auto band_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunks.size(), device_protocol::kLwt2DBandConfigPageBytes,
-      build_lwt_2d_band_config_words(plan), workload, "2D wavelet metadata");
-
-  WorkingBuffers2D buffers{
-      .plane_tile_counts = {},
-      .outputs =
-          {
-              std::get<0>(tensor_return_value).buffer(),
-              std::get<1>(tensor_return_value).buffer(),
-              std::get<2>(tensor_return_value).buffer(),
-              std::get<3>(tensor_return_value).buffer(),
-          },
-      .chunk_config = std::move(chunk_config),
-      .route_config = std::move(route_config),
-      .band_config = std::move(band_config),
-      .cores = std::move(cores),
-  };
-  for (size_t slot = 0; slot < buffers.plane_tile_counts.size(); ++slot) {
-    buffers.plane_tile_counts[slot] = checked_u32(
-        plan.allocated_plane_slot_bytes[slot] / kTileBytes, "2D LWT workspace plane tiles");
-  }
-  auto descriptor = create_program_descriptor(
-      core_range_set(buffers.cores), input_buffers, buffers, Scheme::compute_scheme_header,
-      Scheme::compute_scheme_type, operation_attributes.boundary_mode, false, scratch_tile_count);
-  const std::vector<CoreChunkWork> work =
-      wavelet_program_utils::partition_chunk_work(buffers.cores, total_work_items, "2D LWT");
-  const auto [min_work, max_work] =
-      std::minmax_element(work.begin(), work.end(), [](const auto &lhs, const auto &rhs) {
-        return lhs.chunk_count < rhs.chunk_count;
-      });
-  log_debug(tt::LogOp,
-            "ttwt::dwt_2d batch scheduler: B={}, chunks_per_sample={}, total_work_items={}, "
-            "active_cores={}, "
-            "work_items_per_core={}..{}, max_per_core_workspace_bytes={}",
-            input_shape.batch_count, chunks_per_sample, total_work_items, buffers.cores.size(),
-            min_work->chunk_count, max_work->chunk_count, plan.allocated_l1_bytes);
-  const uint32_t input_tiles_per_sample =
-      tile_pages_per_batch_item(tensor_args.input, input_shape.batch_count, "2D LWT input");
-  const uint32_t output_tiles_per_sample = tile_pages_per_batch_item(
-      std::get<0>(tensor_return_value), input_shape.batch_count, "2D LWT output");
-  for (const auto &core_work : work) {
-    descriptor.kernels[0].emplace_runtime_args(
-        core_work.core, reader_args(input_buffer, plan, buffers, core_work, chunks_per_sample,
-                                    input_tiles_per_sample));
-    bind_compute_args_2d(descriptor.kernels[1], plan, core_work);
-    descriptor.kernels[2].emplace_runtime_args(
-        core_work.core,
-        writer_args(plan, buffers, core_work, chunks_per_sample, output_tiles_per_sample));
-  }
-  wavelet_program_utils::append_program_to_mesh_ranges(
-      workload, std::move(descriptor), tensor_coords,
-      "2D wavelet workload has no mesh coordinate range");
-  return workload;
-}
-
-template <typename Scheme>
-[[nodiscard]] tt::tt_metal::WorkloadDescriptor
-build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2DInputs &tensor_args,
-                          ttnn::Tensor &tensor_return_value,
-                          const ttnn::MeshCoordinateRangeSet &tensor_coords) {
-  auto &mesh_device = *tensor_args.ll.device();
-  const Logical2DShape band_shape = logical_2d_shape(tensor_args.ll, "2D ILWT LL input");
-  const std::array<const tt::tt_metal::Buffer *, device_protocol::kLwt2DBandCount> band_buffers = {
-      tensor_args.ll.buffer(), tensor_args.lh.buffer(), tensor_args.hl.buffer(),
-      tensor_args.hh.buffer()};
-  Ilwt2DExecutionPlan plan = make_inverse_plan_2d<Scheme>(
-      mesh_device, operation_attributes.output_height, operation_attributes.output_width,
-      operation_attributes.boundary_mode, operation_attributes.available_l1_bytes);
-
-  const uint32_t chunks_per_sample = checked_u32(plan.chunks.size(), "2D ILWT chunks per sample");
-  const uint32_t total_work_items =
-      checked_u32(static_cast<size_t>(chunks_per_sample) * band_shape.batch_count,
-                  "2D ILWT total batch work items");
-  std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
-      mesh_device,
-      std::min(wavelet_program_utils::worker_core_count(
-                   mesh_device, "2D wavelet transforms require at least one worker core"),
-               total_work_items),
-      "2D ILWT active core count exceeds the worker grid");
-  tt::tt_metal::WorkloadDescriptor workload;
-  using InverseScheme = typename Scheme::inverse;
-  constexpr size_t expected_route_count = 4U * InverseScheme::num_steps;
-  for (const auto &chunk : plan.chunks) {
-    TT_FATAL(chunk.routes.size() == expected_route_count,
-             "2D IDWT planner produced {} routes, but the kernel ABI requires {}",
-             chunk.routes.size(), expected_route_count);
-  }
-  const size_t route_count = plan.chunks.front().routes.size();
-  const uint32_t scratch_tile_count =
-      noc_scratch_tile_count(operation_attributes.boundary_mode, true, route_count);
-  const size_t config_capacity = static_cast<size_t>(scratch_tile_count) * kTileBytes / 2;
-  TT_FATAL(route_count * device_protocol::kLwt2DRouteConfigPageBytes <= config_capacity,
-           "2D ILWT route descriptors exceed the per-RISC preload region");
-
-  auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunks.size(), device_protocol::kLwt2DChunkConfigPageBytes,
-      build_ilwt_2d_chunk_config_words(plan), workload, "2D wavelet metadata");
-  auto route_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunks.size() * route_count, device_protocol::kLwt2DRouteConfigPageBytes,
-      build_ilwt_2d_route_config_words(plan), workload, "2D wavelet metadata");
-  auto band_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunks.size(), device_protocol::kLwt2DBandConfigPageBytes,
-      build_ilwt_2d_band_config_words(plan), workload, "2D wavelet metadata");
-
-  WorkingBuffers2D buffers{
-      .plane_tile_counts = {},
-      .outputs =
-          {
-              tensor_return_value.buffer(),
-              tensor_return_value.buffer(),
-              tensor_return_value.buffer(),
-              tensor_return_value.buffer(),
-          },
-      .chunk_config = std::move(chunk_config),
-      .route_config = std::move(route_config),
-      .band_config = std::move(band_config),
-      .cores = std::move(cores),
-  };
-  for (size_t slot = 0; slot < buffers.plane_tile_counts.size(); ++slot) {
-    buffers.plane_tile_counts[slot] = checked_u32(
-        plan.allocated_plane_slot_bytes[slot] / kTileBytes, "2D ILWT workspace plane tiles");
-  }
-  auto descriptor = create_program_descriptor(
-      core_range_set(buffers.cores), band_buffers, buffers, InverseScheme::compute_scheme_header,
-      InverseScheme::compute_scheme_type, operation_attributes.boundary_mode, true,
-      scratch_tile_count);
-  const std::vector<CoreChunkWork> work =
-      wavelet_program_utils::partition_chunk_work(buffers.cores, total_work_items, "2D ILWT");
-  const auto [min_work, max_work] =
-      std::minmax_element(work.begin(), work.end(), [](const auto &lhs, const auto &rhs) {
-        return lhs.chunk_count < rhs.chunk_count;
-      });
-  log_debug(tt::LogOp,
-            "ttwt::idwt_2d batch scheduler: B={}, chunks_per_sample={}, total_work_items={}, "
-            "active_cores={}, "
-            "work_items_per_core={}..{}, max_per_core_workspace_bytes={}",
-            band_shape.batch_count, chunks_per_sample, total_work_items, buffers.cores.size(),
-            min_work->chunk_count, max_work->chunk_count, plan.allocated_l1_bytes);
-  const uint32_t input_tiles_per_sample =
-      tile_pages_per_batch_item(tensor_args.ll, band_shape.batch_count, "2D ILWT input band");
-  const uint32_t output_tiles_per_sample =
-      tile_pages_per_batch_item(tensor_return_value, band_shape.batch_count, "2D ILWT output");
-  for (const auto &core_work : work) {
-    descriptor.kernels[0].emplace_runtime_args(
-        core_work.core, inverse_reader_args(band_buffers, plan, buffers, core_work,
-                                            chunks_per_sample, input_tiles_per_sample));
-    bind_compute_args_2d(descriptor.kernels[1], plan, core_work);
-    descriptor.kernels[2].emplace_runtime_args(
-        core_work.core,
-        inverse_writer_args(plan, buffers, core_work, chunks_per_sample, output_tiles_per_sample));
-  }
-  wavelet_program_utils::append_program_to_mesh_ranges(
-      workload, std::move(descriptor), tensor_coords,
-      "2D wavelet workload has no mesh coordinate range");
-  return workload;
 }
 
 void validate_forward_inputs_2d(const Lwt2DParams &operation_attributes,
@@ -818,6 +239,599 @@ void validate_inverse_inputs_2d(const Ilwt2DParams &operation_attributes,
           *tensor_args.preallocated_output, *input, "2D IDWT output must not alias an input band");
     }
   }
+}
+
+constexpr uint32_t kFramesCb = tt::CBIndex::c_0;
+constexpr uint32_t kReadyCb = tt::CBIndex::c_1;
+constexpr uint32_t kRouteCb = tt::CBIndex::c_2;
+constexpr uint32_t kDoneCb = tt::CBIndex::c_3;
+constexpr uint32_t kFreeCb = tt::CBIndex::c_4;
+constexpr uint32_t kReaderStagingCb = tt::CBIndex::c_5;
+constexpr uint32_t kWriterStagingCb = tt::CBIndex::c_6;
+constexpr uint32_t kReaderStagingBytes = 32U * 1024U;
+constexpr uint32_t kWriterStagingBytes = 16U * 1024U;
+constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
+constexpr uint32_t kSemArrive = 0;
+constexpr uint32_t kSemGo = 1;
+constexpr const char *kReaderKernel = "dataflow/lwt_2d_reader.cpp";
+constexpr const char *kWriterKernel = "dataflow/lwt_2d_writer.cpp";
+constexpr const char *kComputeKernel = "compute/lwt_compute.cpp";
+
+// Bytes of one frame set: the sets share a CB of 16 B pages (at most 65535 pages).
+[[nodiscard]] uint64_t set_budget_2d(const uint32_t available_l1_bytes, const uint32_t sets) {
+  const uint64_t fixed = kReservedL1Bytes + kReaderStagingBytes + kWriterStagingBytes;
+  if (available_l1_bytes <= fixed + 64U * 1024U) {
+    return 0;
+  }
+  constexpr uint64_t kMaxFramesBytes =
+      uint64_t{65535} * frame_protocol::kPageElements * sizeof(float);
+  return std::min<uint64_t>(available_l1_bytes - fixed, kMaxFramesBytes) / sets;
+}
+
+// Two frame sets overlap a chunk's I/O with the previous chunk's compute. Rows too wide for two
+// sets run with one.
+template <typename PlanPasses>
+[[nodiscard]] uint32_t plan_frame_sets(const uint32_t available_l1_bytes, PlanPasses &&plan) {
+  for (const uint32_t sets : {2U, 1U}) {
+    if (plan(set_budget_2d(available_l1_bytes, sets))) {
+      return sets;
+    }
+  }
+  return 0;
+}
+
+// Inputs may live in DRAM or L1 (the reader keeps one accessor per input); the writer and the
+// intermediate are DRAM-only.
+[[nodiscard]] bool tile_interleaved(const ttnn::Tensor &tensor) {
+  const auto *buffer = tensor.buffer();
+  return buffer != nullptr &&
+         tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+         tensor.layout() == ttnn::Layout::TILE && buffer->page_size() == kTileBytes;
+}
+
+[[nodiscard]] bool dram_interleaved(const ttnn::Tensor &tensor) {
+  return tile_interleaved(tensor) &&
+         tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM;
+}
+
+// Horizontal pass: rows per chunk divide 16 so a chunk stays in one face-row band. Picks the
+// largest count that fits the set budget and gives every core kMinChunks chunks, then stacks more
+// rows while that adds no frame blocks (the forward only until one chunk per core covers the
+// image).
+template <typename MakeRows>
+[[nodiscard]] std::optional<AxisFramePlan>
+pick_rows_plan(MakeRows &&make_rows, const uint32_t height, const uint32_t cores,
+               const uint64_t budget, const bool inverse) {
+  constexpr uint32_t kMinChunks = 2;
+  constexpr uint32_t kMaxRows = 8;
+  const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * kMinChunks));
+  std::optional<AxisFramePlan> picked;
+  for (const uint32_t rows : {8U, 4U, 2U, 1U}) {
+    if (rows > target && rows != 1U) {
+      continue;
+    }
+    AxisFramePlan plan = make_rows(rows);
+    if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
+      picked = std::move(plan);
+      break;
+    }
+  }
+  if (!picked) {
+    return std::nullopt;
+  }
+  uint32_t limit = kMaxRows;
+  if (!inverse) {
+    limit = 1;
+    while (limit < kMaxRows && tt::div_up(height, limit) > cores) {
+      limit *= 2;
+    }
+  }
+  for (uint32_t rows = picked->rows * 2; rows <= limit; rows *= 2) {
+    AxisFramePlan plan = make_rows(rows);
+    if (plan.block_count != picked->block_count ||
+        uint64_t{plan.total_datums} * sizeof(float) > budget) {
+      break;
+    }
+    picked = std::move(plan);
+  }
+  return picked;
+}
+
+// Vertical pass: y chunks per strip, enough for kMinUnits units per core, or a single wave of units
+// with single_wave.
+template <typename MakeStrips>
+[[nodiscard]] std::optional<AxisFramePlan>
+pick_strip_plan(MakeStrips &&make_strips, const size_t out_len, const uint32_t strip_planes,
+                const uint32_t cores, const uint64_t budget, const size_t granule,
+                const bool single_wave) {
+  constexpr uint32_t kMinUnits = 2;
+  const size_t max_chunks = std::max<size_t>(1, tt::div_up(out_len, granule));
+  const size_t planes = std::max<uint32_t>(1, strip_planes);
+  // At least two y chunks: whole-height units pipeline poorly.
+  size_t chunks = std::max<size_t>(2, tt::div_up(size_t{cores} * kMinUnits, planes));
+  if (single_wave) {
+    chunks = std::min(chunks, std::max<size_t>(2, cores / planes));
+  }
+  for (chunks = std::min(chunks, max_chunks);; ++chunks) {
+    AxisFramePlan plan = make_strips(tt::div_up(out_len, chunks));
+    if (uint64_t{plan.total_datums} * sizeof(float) <= budget) {
+      return plan;
+    }
+    if (chunks >= max_chunks) {
+      return std::nullopt;
+    }
+  }
+}
+
+struct Program2D {
+  AxisFramePlan phase0;
+  AxisFramePlan phase1;
+  uint32_t phase0_items{0};
+  uint32_t phase1_items{0};
+  std::array<uint32_t, lwt_2d_config::kGeometryWords> geometry{};
+  bool inverse{false};
+  const char *scheme_header{};
+  const char *scheme_type{};
+  std::array<const tt::tt_metal::Buffer *, 4> inputs{};
+  std::array<tt::tt_metal::Buffer *, 4> outputs{};
+  uint32_t im_pages{0};
+  uint32_t im_page_bytes{0};
+  uint32_t frame_sets{2};
+  // Forward x/y extension mode (the inverse reads coefficients and extends nothing).
+  BoundaryMode boundary_mode{BoundaryMode::kSymmetric};
+};
+
+[[nodiscard]] std::vector<uint32_t> route_table_2d(const AxisFramePlan &plan) {
+  std::vector<uint32_t> table;
+  table.reserve(1 + 2 * plan.routes.size());
+  table.push_back(plan.block_count);
+  for (const auto &route : plan.routes) {
+    table.push_back(route.base_page0);
+    table.push_back(route.source_datum0);
+  }
+  return table;
+}
+
+[[nodiscard]] tt::tt_metal::WorkloadDescriptor
+build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Program2D &io,
+                  const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  tt::tt_metal::WorkloadDescriptor workload;
+  const auto &horizontal = io.inverse ? io.phase1 : io.phase0;
+  const auto &vertical = io.inverse ? io.phase0 : io.phase1;
+  const uint32_t worker_cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "2D wavelet transforms require at least one worker core");
+  const uint32_t active = std::min(worker_cores, std::max(io.phase0_items, io.phase1_items));
+  std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
+      mesh_device, active, "2D active core count exceeds the worker grid");
+  const auto core_set = core_range_set(cores);
+  // Pass 1 is interleaved (core k runs items k, k + cores, ...) so concurrent 64 B intermediate
+  // accesses share DRAM rows; pass 0 stays contiguous.
+  constexpr uint32_t interleave_mask = 0b10; // bit = pass
+  const auto partition = [&](const uint32_t items, const uint32_t interleave) {
+    std::vector<CoreChunkWork> work;
+    const uint32_t count = static_cast<uint32_t>(cores.size());
+    uint32_t begin = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+      const uint32_t n = items / count + (index < items % count ? 1U : 0U);
+      work.push_back(CoreChunkWork{
+          .core = cores[index], .chunk_begin = interleave != 0 ? index : begin, .chunk_count = n});
+      begin += n;
+    }
+    return work;
+  };
+  const auto item_stride = [&](const uint32_t pass) {
+    return (interleave_mask >> pass & 1U) != 0 ? static_cast<uint32_t>(cores.size()) : 1U;
+  };
+  const auto work0 = partition(io.phase0_items, interleave_mask & 1U);
+  const auto work1 = partition(io.phase1_items, interleave_mask & 2U);
+
+  auto intermediate = wavelet_program_utils::create_replicated_dram_pages(mesh_device, io.im_pages,
+                                                                          io.im_page_bytes);
+  tt::tt_metal::Buffer *im_buffer = intermediate->get_backing_buffer();
+  workload.buffers.push_back({intermediate, im_buffer});
+
+  const uint32_t set_datums = std::max(io.phase0.total_datums, io.phase1.total_datums);
+  const uint32_t set_pages = set_datums / frame_protocol::kPageElements;
+  const uint32_t set_bytes = set_datums * static_cast<uint32_t>(sizeof(float));
+  const uint32_t l1_alignment =
+      mesh_device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
+
+  tt::tt_metal::ProgramDescriptor descriptor;
+  add_cb(descriptor, core_set, kFramesCb, io.frame_sets * set_pages,
+         frame_protocol::kPageElements * sizeof(float), false);
+  for (const uint32_t cb : {kReadyCb, kDoneCb, kFreeCb}) {
+    add_cb(descriptor, core_set, cb, io.frame_sets, l1_alignment, false);
+  }
+  add_cb(descriptor, core_set, kRouteCb, 1, l1_alignment, false);
+  add_cb(descriptor, core_set, kReaderStagingCb, 1, kReaderStagingBytes, false);
+  add_cb(descriptor, core_set, kWriterStagingCb, 1, kWriterStagingBytes, false);
+  for (const uint32_t id : {kSemArrive, kSemGo}) {
+    descriptor.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+        .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0});
+  }
+
+  std::vector<uint32_t> reader_compile = {kReadyCb,
+                                          kFreeCb,
+                                          kFramesCb,
+                                          kReaderStagingCb,
+                                          kReaderStagingBytes,
+                                          static_cast<uint32_t>(io.inverse),
+                                          kSemArrive,
+                                          kSemGo};
+  // One accessor per input: the inverse bands may mix L1 and DRAM storage.
+  for (const auto *input : io.inputs) {
+    tt::tt_metal::TensorAccessorArgs(*input).append_to(reader_compile);
+  }
+  tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(reader_compile);
+  reader_compile.push_back(io.im_page_bytes);
+  reader_compile.push_back(static_cast<uint32_t>(io.boundary_mode));
+  std::vector<uint32_t> writer_compile = {kDoneCb,
+                                          kFreeCb,
+                                          kFramesCb,
+                                          kWriterStagingCb,
+                                          kWriterStagingBytes,
+                                          static_cast<uint32_t>(io.inverse),
+                                          kSemArrive};
+  tt::tt_metal::TensorAccessorArgs(*io.outputs[0]).append_to(writer_compile);
+  tt::tt_metal::TensorAccessorArgs(*im_buffer).append_to(writer_compile);
+  writer_compile.push_back(io.im_page_bytes);
+
+  std::vector<uint32_t> io_common(io.geometry.begin(), io.geometry.end());
+  io_common[lwt_2d_config::kItemStride0] = item_stride(0);
+  io_common[lwt_2d_config::kItemStride1] = item_stride(1);
+  io_common.insert(io_common.end(), horizontal.chunk_words.begin(),
+                   horizontal.chunk_words.begin() + lwt_2d_config::kChunkWords);
+  io_common.insert(io_common.end(), vertical.chunk_words.begin(), vertical.chunk_words.end());
+
+  tt::tt_metal::KernelDescriptor reader;
+  reader.kernel_source = ttwt::detail::runtime_resources::kernel_path(kReaderKernel);
+  reader.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(reader);
+  reader.core_ranges = core_set;
+  reader.compile_time_args = std::move(reader_compile);
+  reader.common_runtime_args = io_common;
+  reader.config = tt::tt_metal::ReaderConfigDescriptor{};
+
+  tt::tt_metal::KernelDescriptor writer;
+  writer.kernel_source = ttwt::detail::runtime_resources::kernel_path(kWriterKernel);
+  writer.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(writer);
+  writer.core_ranges = core_set;
+  writer.compile_time_args = std::move(writer_compile);
+  writer.common_runtime_args = io_common;
+  writer.config = tt::tt_metal::WriterConfigDescriptor{};
+
+  tt::tt_metal::KernelDescriptor compute;
+  compute.kernel_source = ttwt::detail::runtime_resources::kernel_path(kComputeKernel);
+  compute.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+  add_runtime_resource_include_path(compute);
+  compute.core_ranges = core_set;
+  compute.compile_time_args = {kFramesCb, kReadyCb, kRouteCb, kDoneCb};
+  const std::string header = ttwt::detail::runtime_resources::scheme_header(io.scheme_header);
+  if (io.inverse) {
+    compute.defines = {{"ILWT_SCHEME_HEADER", header},
+                       {"ILWT_SCHEME_TYPE", io.scheme_type},
+                       {"ILWT_INLINE_INVERSE_SCALE", "1"}};
+  } else {
+    compute.defines = {{"LWT_SCHEME_HEADER", header},
+                       {"LWT_SCHEME_TYPE", io.scheme_type},
+                       {"LWT_INLINE_TERMINAL_SCALE", "1"}};
+  }
+  compute.defines.emplace_back("LWT_PHASES", "2");
+  compute.defines.emplace_back("LWT_PHASE0_STRIDE", std::to_string(io.phase0.sample_width));
+  compute.defines.emplace_back("LWT_PHASE1_STRIDE", std::to_string(io.phase1.sample_width));
+  std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
+      NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+  unpack_to_dest_mode[kFramesCb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+  compute.config = tt::tt_metal::ComputeConfigDescriptor{
+      .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+      .fp32_dest_acc_en = true,
+      .unpack_to_dest_mode = unpack_to_dest_mode,
+  };
+  std::vector<uint32_t> compute_common = route_table_2d(io.phase0);
+  const auto table1 = route_table_2d(io.phase1);
+  TT_FATAL(table1.size() == compute_common.size(), "2D passes disagree on the route count");
+  compute_common.insert(compute_common.end(), table1.begin(), table1.end());
+  compute.common_runtime_args = std::move(compute_common);
+
+  const auto coordinator = mesh_device.worker_core_from_logical_core(cores.front());
+  for (size_t index = 0; index < cores.size(); ++index) {
+    const auto &core = cores[index];
+    const bool is_coordinator = index == 0;
+    tt::tt_metal::KernelDescriptor::RTArgList reader_args;
+    for (const auto *input : io.inputs) {
+      reader_args.push_back(const_cast<tt::tt_metal::Buffer *>(input));
+    }
+    reader_args.push_back(im_buffer);
+    reader_args.push_back(work0[index].chunk_begin);
+    reader_args.push_back(work0[index].chunk_count);
+    reader_args.push_back(work1[index].chunk_begin);
+    reader_args.push_back(work1[index].chunk_count);
+    reader_args.push_back(io.frame_sets);
+    reader_args.push_back(set_bytes);
+    reader_args.push_back(static_cast<uint32_t>(coordinator.x));
+    reader_args.push_back(static_cast<uint32_t>(coordinator.y));
+    reader_args.push_back(static_cast<uint32_t>(cores.size()));
+    reader_args.push_back(is_coordinator ? 1U : 0U);
+    if (is_coordinator) {
+      for (const auto &other : cores) {
+        const auto noc = mesh_device.worker_core_from_logical_core(other);
+        reader_args.push_back(static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << 16));
+      }
+    }
+    reader.emplace_runtime_args(core, reader_args);
+    const size_t reader_words = io_common.size() + reader.runtime_args.back().second.size();
+    TT_FATAL(reader_words + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
+             "2D DWT needs {} vertical chunks per strip, over the Tensix runtime-argument limit",
+             vertical.chunk_count);
+
+    tt::tt_metal::KernelDescriptor::RTArgList writer_args;
+    for (auto *output : io.outputs) {
+      writer_args.push_back(output);
+    }
+    writer_args.push_back(im_buffer);
+    writer_args.push_back(work0[index].chunk_begin);
+    writer_args.push_back(work0[index].chunk_count);
+    writer_args.push_back(work1[index].chunk_begin);
+    writer_args.push_back(work1[index].chunk_count);
+    writer_args.push_back(io.frame_sets);
+    writer_args.push_back(set_bytes);
+    writer_args.push_back(static_cast<uint32_t>(coordinator.x));
+    writer_args.push_back(static_cast<uint32_t>(coordinator.y));
+    writer.emplace_runtime_args(core, writer_args);
+
+    tt::tt_metal::KernelDescriptor::RTArgList compute_args;
+    compute_args.push_back(work0[index].chunk_count);
+    compute_args.push_back(io.frame_sets);
+    compute_args.push_back(set_pages);
+    compute_args.push_back(work1[index].chunk_count);
+    compute.emplace_runtime_args(core, compute_args);
+  }
+  descriptor.kernels.push_back(std::move(reader));
+  descriptor.kernels.push_back(std::move(compute));
+  descriptor.kernels.push_back(std::move(writer));
+  wavelet_program_utils::append_program_to_mesh_ranges(
+      workload, std::move(descriptor), tensor_coords,
+      "2D wavelet workload has no mesh coordinate range");
+  return workload;
+}
+
+[[nodiscard]] uint32_t left_pad_2d(const LiftingForwardPlan &plan) {
+  return plan.preprocess_layout.pad_config.left;
+}
+
+template <typename Scheme>
+[[nodiscard]] tt::tt_metal::WorkloadDescriptor build_forward_workload_2d(
+    const Lwt2DParams &operation_attributes, const Lwt2DInputs &tensor_args,
+    std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> &outputs,
+    const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  auto &mesh_device = *tensor_args.input.device();
+  const Logical2DShape shape = logical_2d_shape(tensor_args.input, "2D DWT input");
+  TT_FATAL(tile_interleaved(tensor_args.input) && dram_interleaved(std::get<0>(outputs)) &&
+               dram_interleaved(std::get<1>(outputs)) && dram_interleaved(std::get<2>(outputs)) &&
+               dram_interleaved(std::get<3>(outputs)),
+           "2D DWT requires an FP32 TILE interleaved input and DRAM-interleaved outputs");
+  const uint32_t H = shape.height;
+  const uint32_t W = shape.width;
+  const auto signal = [](const uint32_t length) {
+    return SignalBuffer{
+        .length = length, .stick_width = kStickWidth, .element_size_bytes = sizeof(float)};
+  };
+  const LiftingForwardPlan y_plan =
+      make_forward_lifting_plan<Scheme>(signal(H), operation_attributes.boundary_mode);
+  const LiftingForwardPlan x_plan =
+      make_forward_lifting_plan<Scheme>(signal(W), operation_attributes.boundary_mode);
+  TT_FATAL(frame_plan_supported(y_plan) && frame_plan_supported(x_plan),
+           "2D DWT input {}x{} is too small for {}: a lifting step needs more samples than one "
+           "split stream holds",
+           H, W, Scheme::name);
+  const Logical2DShape band = logical_2d_shape(std::get<0>(outputs), "2D DWT LL output");
+  const uint32_t cx = checked_u32(x_plan.output_length, "2D cx");
+  const uint32_t cy = checked_u32(y_plan.output_length, "2D cy");
+  TT_FATAL(band.height == cy && band.width == cx && band.batch_count == shape.batch_count,
+           "2D DWT output bands {}x{} (batch {}) do not match the planned {}x{} (batch {})",
+           band.height, band.width, band.batch_count, cy, cx, shape.batch_count);
+  const uint32_t images = checked_u32(shape.batch_count, "2D batch");
+  const uint32_t cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "2D wavelet transforms require at least one worker core");
+  const uint32_t strips = tt::div_up(cx, lwt_2d_config::kStrip);
+  std::optional<AxisFramePlan> rows;
+  std::optional<AxisFramePlan> cols;
+  const uint32_t frame_sets =
+      plan_frame_sets(operation_attributes.available_l1_bytes, [&](const uint64_t budget) {
+        rows = pick_rows_plan(
+            [&](const uint32_t r) {
+              return make_forward_axis_plan(x_plan, Scheme::delay_even, Scheme::delay_odd,
+                                            x_plan.output_length, 1, r);
+            },
+            H, cores, budget, /*inverse=*/false);
+        cols = pick_strip_plan(
+            [&](const size_t len) {
+              return make_forward_axis_plan(y_plan, Scheme::delay_even, Scheme::delay_odd, len,
+                                            lwt_2d_config::kStrip, 1);
+            },
+            y_plan.output_length, 2U * strips, cores, budget, 32, /*single_wave=*/true);
+        return rows && cols && rows->chunk_count == 1;
+      });
+  TT_FATAL(frame_sets != 0, "2D DWT input {}x{} does not fit the per-core L1 frame budget", H, W);
+  constexpr size_t expected_routes = executable_step_count<Scheme>() - 1U;
+  TT_FATAL(rows->routes.size() == expected_routes && cols->routes.size() == expected_routes,
+           "2D DWT planner produced {}/{} routes, but the kernel ABI requires {}",
+           rows->routes.size(), cols->routes.size(), expected_routes);
+  // The reader builds the x extension from interior samples, so every interior split index must
+  // lie inside the stored initial intervals.
+  const uint32_t lpx = left_pad_2d(x_plan);
+  const uint32_t *words = rows->chunk_words.data();
+  const auto covers = [](const uint32_t begin, const uint32_t length, const uint32_t lo,
+                         const uint32_t hi) {
+    return lo >= hi || (begin <= lo && hi <= begin + length);
+  };
+  if (!covers(words[frame_protocol::kInitBegin0], words[frame_protocol::kInitLength0],
+              (lpx + 1) / 2, (lpx + W + 1) / 2) ||
+      !covers(words[frame_protocol::kInitBegin1], words[frame_protocol::kInitLength1], lpx / 2,
+              (lpx + W) / 2)) {
+    TT_THROW("2D DWT width {} is too small for {}: the x extension reaches past the stored samples",
+             W, Scheme::name);
+  }
+  Program2D io;
+  io.phase0 = std::move(*rows);
+  io.phase1 = std::move(*cols);
+  io.inverse = false;
+  io.frame_sets = frame_sets;
+  io.boundary_mode = operation_attributes.boundary_mode;
+  // Smooth mode extends y from the row-transformed x[0] - x[1] and x[H - 1] - x[H - 2], two extra
+  // pass-0 rows: extrapolating the transformed rows themselves amplifies their rounding error.
+  const uint32_t difference_rows = io.boundary_mode == BoundaryMode::kSmooth && H > 1 ? 2U : 0U;
+  const uint32_t items0 =
+      tt::div_up(H, io.phase0.rows) + tt::div_up(difference_rows, io.phase0.rows);
+  const uint32_t items1 = 2U * strips * io.phase1.chunk_count;
+  io.phase0_items = images * items0;
+  io.phase1_items = images * items1;
+  io.geometry[lwt_2d_config::kHeight] = H;
+  io.geometry[lwt_2d_config::kWidth] = W;
+  io.geometry[lwt_2d_config::kImageTilesPerRow] = tt::div_up(W, 32U);
+  io.geometry[lwt_2d_config::kBandTilesPerRow] = tt::div_up(cx, 32U);
+  io.geometry[lwt_2d_config::kRowsPerChunk] = io.phase0.rows;
+  io.geometry[lwt_2d_config::kRowPitch] = io.phase0.pitch_datums;
+  io.geometry[lwt_2d_config::kLeftPadX] = lpx;
+  io.geometry[lwt_2d_config::kLeftPadY] = left_pad_2d(y_plan);
+  io.geometry[lwt_2d_config::kStrips] = strips;
+  io.geometry[lwt_2d_config::kVerticalChunks] = io.phase1.chunk_count;
+  io.geometry[lwt_2d_config::kRowCount] = H;
+  io.geometry[lwt_2d_config::kParityRows] = tt::div_up(H, 2U);
+  io.scheme_header = Scheme::compute_scheme_header;
+  io.scheme_type = Scheme::compute_scheme_type;
+  io.inputs = {tensor_args.input.buffer(), tensor_args.input.buffer(), tensor_args.input.buffer(),
+               tensor_args.input.buffer()};
+  io.outputs = {std::get<0>(outputs).buffer(), std::get<1>(outputs).buffer(),
+                std::get<2>(outputs).buffer(), std::get<3>(outputs).buffer()};
+  const uint32_t im_pages_per_image = 2U * strips * 2U;
+  io.im_pages = images * im_pages_per_image;
+  io.geometry[lwt_2d_config::kItemsPerImage0] = items0;
+  io.geometry[lwt_2d_config::kItemsPerImage1] = items1;
+  io.geometry[lwt_2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
+  io.geometry[lwt_2d_config::kBandPages] = tt::div_up(cy, 32U) * tt::div_up(cx, 32U);
+  io.geometry[lwt_2d_config::kImPagesPerImage] = im_pages_per_image;
+  // Column pages hold one parity's strip rows, padded to an odd multiple of 8 KiB so that
+  // neighbouring strips fall into different DRAM banks.
+  constexpr uint32_t kColumnPageGranule = 8192;
+  const uint32_t column_page_granules = tt::div_up(
+      tt::div_up(H + difference_rows, 2U) * lwt_2d_config::kStripBytes, kColumnPageGranule);
+  io.im_page_bytes = (column_page_granules | 1U) * kColumnPageGranule;
+  return build_workload_2d(mesh_device, io, tensor_coords);
+}
+
+template <typename Scheme>
+[[nodiscard]] tt::tt_metal::WorkloadDescriptor
+build_inverse_workload_2d(const Ilwt2DParams &operation_attributes, const Ilwt2DInputs &tensor_args,
+                          ttnn::Tensor &output, const ttnn::MeshCoordinateRangeSet &tensor_coords) {
+  auto &mesh_device = *tensor_args.ll.device();
+  // The inverse only undoes the lifting steps on the coefficients (no signal extension), so every
+  // boundary mode runs the same program; the mode only shapes the plan through the forward trace.
+  const Logical2DShape band = logical_2d_shape(tensor_args.ll, "2D ILWT LL input");
+  TT_FATAL(tile_interleaved(tensor_args.ll) && tile_interleaved(tensor_args.lh) &&
+               tile_interleaved(tensor_args.hl) && tile_interleaved(tensor_args.hh) &&
+               dram_interleaved(output),
+           "2D IDWT requires FP32 TILE interleaved bands and a DRAM-interleaved output");
+  TT_FATAL(logical_2d_shape(output, "2D ILWT output").batch_count == band.batch_count,
+           "2D IDWT output batch does not match the band batch {}", band.batch_count);
+  const uint32_t images = checked_u32(band.batch_count, "2D batch");
+  using InverseScheme = typename Scheme::inverse;
+  const uint32_t H = operation_attributes.output_height;
+  const uint32_t W = operation_attributes.output_width;
+  const LiftingInversePlan y_inv =
+      make_inverse_lifting_plan<Scheme>(H, band.height, operation_attributes.boundary_mode);
+  const LiftingInversePlan x_inv =
+      make_inverse_lifting_plan<Scheme>(W, band.width, operation_attributes.boundary_mode);
+  TT_FATAL(frame_plan_supported(y_inv.forward_trace) && frame_plan_supported(x_inv.forward_trace),
+           "2D IDWT output {}x{} is too small for {}: a lifting step needs more samples than one "
+           "split stream holds",
+           H, W, InverseScheme::name);
+  const uint32_t cx = band.width;
+  const uint32_t cores = wavelet_program_utils::worker_core_count(
+      mesh_device, "2D wavelet transforms require at least one worker core");
+  const uint32_t strips = tt::div_up(cx, lwt_2d_config::kStrip);
+  std::optional<AxisFramePlan> cols;
+  std::optional<AxisFramePlan> rows;
+  const uint32_t frame_sets =
+      plan_frame_sets(operation_attributes.available_l1_bytes, [&](const uint64_t budget) {
+        cols = pick_strip_plan(
+            [&](const size_t len) {
+              return make_inverse_axis_plan(y_inv, Scheme::delay_even, Scheme::delay_odd, len,
+                                            lwt_2d_config::kStrip, 1);
+            },
+            H, 2U * strips, cores, budget, 64, /*single_wave=*/false);
+        rows = pick_rows_plan(
+            [&](const uint32_t r) {
+              return make_inverse_axis_plan(x_inv, Scheme::delay_even, Scheme::delay_odd, W, 1, r);
+            },
+            H, cores, budget, /*inverse=*/true);
+        return rows && cols && rows->chunk_count == 1;
+      });
+  TT_FATAL(frame_sets != 0, "2D IDWT output {}x{} does not fit the per-core L1 frame budget", H, W);
+  constexpr size_t expected_routes = executable_step_count<InverseScheme>() - 2U;
+  TT_FATAL(rows->routes.size() == expected_routes && cols->routes.size() == expected_routes,
+           "2D IDWT planner produced {}/{} routes, but the kernel ABI requires {}",
+           rows->routes.size(), cols->routes.size(), expected_routes);
+  // Rows of coefficients are DMAed straight into the frames in whole 64 B runs: frame datum and
+  // coefficient index must agree mod 16, and the runs must stay inside the intermediate row.
+  const uint32_t *words = rows->chunk_words.data();
+  for (const uint32_t stream : {0U, 1U}) {
+    const uint32_t begin =
+        words[stream == 0 ? frame_protocol::kInitBegin0 : frame_protocol::kInitBegin1];
+    const uint32_t length =
+        words[stream == 0 ? frame_protocol::kInitLength0 : frame_protocol::kInitLength1];
+    const uint32_t datum =
+        words[stream == 0 ? frame_protocol::kInitDatum0 : frame_protocol::kInitDatum1];
+    if ((datum - begin) % 16 != 0 || datum < begin % 16 ||
+        tt::round_up(begin + length, 16U) > strips * lwt_2d_config::kStrip) {
+      TT_THROW("2D IDWT output width {} is not supported for {}: coefficient rows do not align "
+               "with the frame layout",
+               W, InverseScheme::name);
+    }
+  }
+  Program2D io;
+  io.phase0 = std::move(*cols);
+  io.phase1 = std::move(*rows);
+  io.inverse = true;
+  io.frame_sets = frame_sets;
+  const uint32_t items0 = 2U * strips * io.phase0.chunk_count;
+  const uint32_t items1 = tt::div_up(H, io.phase1.rows);
+  io.phase0_items = images * items0;
+  io.phase1_items = images * items1;
+  io.geometry[lwt_2d_config::kHeight] = H;
+  io.geometry[lwt_2d_config::kWidth] = W;
+  io.geometry[lwt_2d_config::kImageTilesPerRow] = tt::div_up(W, 32U);
+  io.geometry[lwt_2d_config::kBandTilesPerRow] = tt::div_up(cx, 32U);
+  io.geometry[lwt_2d_config::kRowsPerChunk] = io.phase1.rows;
+  io.geometry[lwt_2d_config::kRowPitch] = io.phase1.pitch_datums;
+  io.geometry[lwt_2d_config::kLeftPadX] = left_pad_2d(x_inv.forward_trace);
+  io.geometry[lwt_2d_config::kLeftPadY] = left_pad_2d(y_inv.forward_trace);
+  io.geometry[lwt_2d_config::kStrips] = strips;
+  io.geometry[lwt_2d_config::kVerticalChunks] = io.phase0.chunk_count;
+  io.geometry[lwt_2d_config::kRowCount] = H;
+  io.geometry[lwt_2d_config::kParityRows] = tt::div_up(H, 2U);
+  io.scheme_header = InverseScheme::compute_scheme_header;
+  io.scheme_type = InverseScheme::compute_scheme_type;
+  io.inputs = {tensor_args.ll.buffer(), tensor_args.lh.buffer(), tensor_args.hl.buffer(),
+               tensor_args.hh.buffer()};
+  io.outputs = {output.buffer(), output.buffer(), output.buffer(), output.buffer()};
+  // Column-blocked intermediate: a page holds im_row_block rows of one plane's im_col_block strips,
+  // so pass 0's consecutive 64 B row writes sit im_col_block * 64 B apart and share DRAM rows.
+  constexpr uint32_t im_row_block = 32;
+  const uint32_t im_col_block = std::min<uint32_t>(16U, strips);
+  io.geometry[lwt_2d_config::kImColBlock] = im_col_block;
+  io.geometry[lwt_2d_config::kImRowBlock] = im_row_block;
+  const uint32_t im_pages_per_image =
+      2U * tt::div_up(strips, im_col_block) * lwt_2d_config::im_row_block_stride(H, im_row_block);
+  io.im_pages = images * im_pages_per_image;
+  io.geometry[lwt_2d_config::kItemsPerImage0] = items0;
+  io.geometry[lwt_2d_config::kItemsPerImage1] = items1;
+  io.geometry[lwt_2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
+  io.geometry[lwt_2d_config::kBandPages] = tt::div_up(band.height, 32U) * tt::div_up(cx, 32U);
+  io.geometry[lwt_2d_config::kImPagesPerImage] = im_pages_per_image;
+  io.im_page_bytes = im_row_block * im_col_block * lwt_2d_config::kStripBytes;
+  return build_workload_2d(mesh_device, io, tensor_coords);
 }
 
 } // namespace

@@ -7,6 +7,6 @@ authors:
     given-names: "Nikita"
   - family-names: "Kryvyi"
     given-names: "Andrii"
-version: "0.1.0"
+version: "0.2.0"
 repository-code: "https://github.com/ke1rro/tt-wavelet"
 license: "Apache-2.0"
