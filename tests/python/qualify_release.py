@@ -328,7 +328,7 @@ def main():
     parser.add_argument("--schemes", nargs="*")
     args = parser.parse_args()
     names, modes, root, catalog = inventory()
-    assert importlib.metadata.version("tt-wavelet") == "0.1.0"
+    assert importlib.metadata.version("tt-wavelet") == "0.2.0"
     assert importlib.metadata.version("ttnn") == "0.79.0"
     assert Path(ttwt.__file__).resolve().is_relative_to(Path(__import__("sys").prefix))
     info = dict(

@@ -214,13 +214,8 @@ constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 // Two frame sets double-buffer chunks so reader, compute and writer overlap.
 [[nodiscard]] uint32_t frame_sets() { return 2; }
 
-// More chunks shorten pipeline fill/drain but add halo and per-chunk sync. The inverse, whose
-// interleaving writer is the slowest stage, also limits chunks to ~8K samples each.
-//
-// Every chunk also pays fixed costs: each route's unpack/SFPU/pack setup (~0.5 us on Blackhole,
-// independent of the data) and the reader's per-chunk DRAM round trips. A chunk therefore needs a
-// minimum length before splitting pays: measured on p150b, ~12K samples for the forward (bound by
-// the reader) and ~64 * (routes + 8) for the inverse. Shorter work runs as fewer, longer chunks.
+// Chunks per core: enough to overlap the pipeline stages, but each chunk must be long enough to
+// amortize its fixed per-route and per-chunk costs. The inverse also caps chunk length.
 [[nodiscard]] uint32_t chunks_per_core(const uint32_t sets, const bool inverse,
                                        const size_t samples_per_core, const size_t routes) {
   if (sets < 2) {
@@ -360,7 +355,7 @@ struct ProgramInputs {
     common_args.push_back(route.base_page0);
     common_args.push_back(route.source_datum0);
   }
-  TT_FATAL(common_args.size() + 1 + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
+  TT_FATAL(common_args.size() + 3 + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
            "1D compute route table exceeds the Tensix runtime-argument limit");
   compute_descriptor.common_runtime_args = std::move(common_args);
 

@@ -67,13 +67,9 @@ constexpr bool kSpecializePredictUpdateStep = true;
 constexpr bool kSpecializePredictUpdateStep = false;
 #endif
 
-// How the step functions take a route's coefficients. Passed by value, the std::array argument of
-// each of the ~100 routes inlined into a 2D kernel gets its own stack slot: about 800 B of stack
-// for UNPACK and PACK in coif15 or coif17. Blackhole's 4 KB of TRISC local memory holds that. On
-// Wormhole the local memory is 2 KB and UNPACK and PACK keep 1 KB of it for the firmware's CB
-// interfaces (__ldm_bss_end = 0x428), so the stack overflows into the kernel's globals and the CB
-// interfaces and the kernel hangs or computes garbage. Wormhole passes a reference to static
-// storage instead (Step::coeff_bits, the static h of run_strided_groups, kUnreadCoeffs).
+// How the step functions take a route's coefficients. By value, every inlined route of a long 2D
+// kernel gets its own stack slot, which overflows the 1 KB UNPACK/PACK stack on Wormhole, so
+// Wormhole passes references to static storage.
 #if defined(ARCH_WORMHOLE)
 template <uint32_t K> using CoeffsArg = const std::array<uint32_t, K> &;
 #else
@@ -210,15 +206,12 @@ __attribute__((noinline)) void route_end(const FrameTokens &tokens, const bool l
 }
 
 // Pipelined unpack-to-DEST for aligned-tap blocks: UNPACK fills one DEST half per block while the
-// SFPU works on the other, instead of the LLK's per-tile UNPACK/MATH handshake.
+// SFPU works on the other. A block's K + 1 <= 4 tiles never cross a half.
 //   PACK   --kSemHalfFree-->  UNPACK  (half packed and released; starts at 2)
 //   UNPACK --kSemUnpacked-->  MATH    (every tile of the block is in DEST)
-// Each DEST half has one owner at a time (Dst.md); a block's K + 1 <= 4 tiles never cross a half.
-// Blackhole: a ZEROACC in the same cycle as an unpack write drops its DstRowValid update, so PACK
-// releases halves without ZEROACC and MATH re-validates only a route's first block with ZEROACC
-// Revert. Wormhole keeps the write's update in that case and leaves Revert undefined, so it skips
-// that step (tt-isa-documentation WormholeB0 ZEROACC.md).
-// The LLK uses FPU_SFPU / UNPACK_MATH_DONE only in experimental ops, so they are free here.
+// On Blackhole a ZEROACC racing an unpack write drops its DstRowValid update, so PACK releases
+// halves without ZEROACC and MATH revalidates a route's first block with ZEROACC Revert (undefined
+// on Wormhole, which skips it). The LLK uses these two semaphores only in experimental ops.
 constexpr uint32_t kSemHalfFree = ckernel::semaphore::FPU_SFPU;
 constexpr uint32_t kSemUnpacked = ckernel::semaphore::UNPACK_MATH_DONE;
 
@@ -311,10 +304,8 @@ run_tap_blocks(const uint32_t cb_frames, const std::array<uint32_t, K> &h_coeffs
   cfg_reg_rmw_tensix<THCON_SEC0_REG5_Dest_cntx1_address_RMW>(4 * 16);
   TTI_SETC16(SRCA_SET_Base_ADDR32, 0x4);
 #if defined(ARCH_WORMHOLE)
-  // Leave unpacker 0 as the Wormhole LLK's unpack_to_dest_tile_done does (TEN-3868): one UNPACR to
-  // SrcA after the last UNPACR to DEST, so that a later SrcA hand-off by UNPACR_NOP / SETDVALID, in
-  // this kernel or the next one on this core, is defined (tt-isa-documentation WormholeB0
-  // SrcASrcB.md, "giving SrcA to the Matrix Unit after an UNPACR to Dst").
+  // As the Wormhole LLK's unpack_to_dest_tile_done (TEN-3868): one UNPACR to SrcA after the last
+  // UNPACR to DEST keeps later SrcA hand-offs defined.
   TTI_SETADCXX(p_setadc::UNP_A, FACE_C_DIM - 1, 0x0);
   TT_UNPACR(SrcA, 0, 0, unp_cfg_context, 0, 1 /* OvrdThreadId */, 0 /* Dvalid */,
             p_unpacr::RAREFYB_DISABLE, 1, 0, 0, 0, 1);
@@ -395,8 +386,7 @@ run_predict_update_step(const uint32_t cb_frames, CoeffsArg<K> h_coeffs, const u
     UNPACK(TT_SETADCXX(p_setadc::UNP_A, source_x + 255U, source_x));
     copy_tile(cb_frames, source_page, kDstSourceA);
 #if defined(ARCH_WORMHOLE)
-    // Wormhole's copy_tile ends with the LLK's TEN-3868 dummy unpack (unpack_to_dest_tile_done),
-    // which resets the X range to [0, 255]: restore source B's shifted window.
+    // Wormhole's copy_tile resets the X range (TEN-3868 dummy unpack): restore source B's window.
     UNPACK(TT_SETADCXX(p_setadc::UNP_A, source_x + 255U, source_x));
 #endif
     copy_tile(cb_frames, source_page + kSourceBPageOffset, kDstSourceB);
