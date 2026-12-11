@@ -31,7 +31,7 @@ def test_wheel_metadata_and_runtime_closure(wheel):
     assert len(metadata_paths) == 1
     metadata = Parser().parsestr(wheel.read(metadata_paths[0]).decode())
     assert metadata["Name"] == "tt-wavelet"
-    assert metadata["Version"] == "0.1.0"
+    assert metadata["Version"] == "0.2.0"
     assert SpecifierSet(metadata["Requires-Python"]) == SpecifierSet(">=3.10,<3.11")
     assert [Requirement(r) for r in metadata.get_all("Requires-Dist", [])] == [
         Requirement("ttnn==0.79.0")

@@ -50,7 +50,7 @@ def test_installed_metadata_types_and_ownership():
     assert Path(ttnn.__file__).resolve().is_relative_to(site)
     assert Path(native._get_resource_root()) == Path(ttwt.__file__).parent / "resources"
     assert set(ttwt.__all__) == set(API)
-    assert importlib.metadata.version("tt-wavelet") == "0.1.0"
+    assert importlib.metadata.version("tt-wavelet") == "0.2.0"
     assert importlib.metadata.version("ttnn") == "0.79.0"
     assert importlib.metadata.requires("tt-wavelet") == ["ttnn==0.79.0"]
     print("PROVIDER=" + importlib.metadata.version("ttnn"))
