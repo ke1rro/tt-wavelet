@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttwt/device/wavelet_2d_operation_impl.hpp"
-#include "ttwt/device/execution_observation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -588,8 +587,6 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
   descriptor.kernels.push_back(std::move(reader));
   descriptor.kernels.push_back(std::move(compute));
   descriptor.kernels.push_back(std::move(writer));
-  ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
-                                         static_cast<uint32_t>(tensor_coords.ranges().size())};
   wavelet_program_utils::append_program_to_mesh_ranges(
       workload, std::move(descriptor), tensor_coords,
       "2D wavelet workload has no mesh coordinate range");

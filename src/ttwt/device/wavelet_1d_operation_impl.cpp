@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttwt/device/wavelet_1d_operation_impl.hpp"
-#include "ttwt/device/execution_observation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -481,8 +480,6 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
   auto descriptor = create_program_descriptor(
       core_range_set(cores), io, plan, chunk_config->get_backing_buffer(), work, chunks_per_sample,
       input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
-  ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
-                                         static_cast<uint32_t>(tensor_coords.ranges().size())};
   wavelet_program_utils::append_program_to_mesh_ranges(
       workload, std::move(descriptor), tensor_coords,
       "Wavelet workload has no mesh coordinate range");
@@ -564,8 +561,6 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
   auto descriptor = create_program_descriptor(
       core_range_set(cores), io, plan, chunk_config->get_backing_buffer(), work, chunks_per_sample,
       input_pages_per_sample, output_pages_per_sample, l1_alignment_bytes);
-  ttwt::detail::execution_observation = {static_cast<uint32_t>(cores.size()),
-                                         static_cast<uint32_t>(tensor_coords.ranges().size())};
   wavelet_program_utils::append_program_to_mesh_ranges(
       workload, std::move(descriptor), tensor_coords,
       "Wavelet workload has no mesh coordinate range");
