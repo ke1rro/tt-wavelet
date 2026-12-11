@@ -40,7 +40,7 @@ def test_wheel_metadata_and_runtime_closure(wheel):
     assert len(extensions) == 1
     root = "ttwt/resources/ttwt/"
     resources = {n for n in names if n.startswith(root) and not n.endswith("/")}
-    assert len(resources) == 134
+    assert len(resources) == 124
     generated = {n for n in resources if n.startswith(root + "generated/wavelet_schemes/")}
     assert len(generated) == 108
     catalog = wheel.read(root + "generated/wavelet_schemes/scheme_catalog.hpp").decode()
@@ -54,7 +54,7 @@ def test_wheel_metadata_and_runtime_closure(wheel):
     inventory = Path(__file__).resolve().parents[2] / "src/ttwt/resources.cmake"
     source_list = inventory.read_text().split("set(TT_WAVELET_RUNTIME_FILES", 1)[1].split(")", 1)[0]
     expected_sources = {root + p for p in source_list.split()}
-    assert len(expected_sources) == 26
+    assert len(expected_sources) == 16
     assert resources - generated == expected_sources
     assert all(wheel.read(n) for n in resources)
     dist_info = metadata_paths[0].split("/")[0] + "/"
