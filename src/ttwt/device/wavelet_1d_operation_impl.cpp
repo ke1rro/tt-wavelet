@@ -359,7 +359,7 @@ struct ProgramInputs {
     common_args.push_back(route.base_page0);
     common_args.push_back(route.source_datum0);
   }
-  TT_FATAL(common_args.size() + 1 + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
+  TT_FATAL(common_args.size() + 3 + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
            "1D compute route table exceeds the Tensix runtime-argument limit");
   compute_descriptor.common_runtime_args = std::move(common_args);
 

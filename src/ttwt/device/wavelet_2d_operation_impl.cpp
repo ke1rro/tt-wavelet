@@ -50,6 +50,8 @@ namespace {
 
 constexpr tt::DataFormat kDataFormat = tt::DataFormat::Float32;
 constexpr uint32_t kTileBytes = kTileHeight2D * kTileWidth2D * sizeof(float);
+constexpr size_t kTensixRuntimeArgWordLimit = 4096;
+constexpr size_t kTensixReservedRuntimeArgWords = 2;
 struct Logical2DShape {
   uint32_t batch_count{1};
   uint32_t height{0};
@@ -561,6 +563,10 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
       }
     }
     reader.emplace_runtime_args(core, reader_args);
+    const size_t reader_words = io_common.size() + reader.runtime_args.back().second.size();
+    TT_FATAL(reader_words + kTensixReservedRuntimeArgWords <= kTensixRuntimeArgWordLimit,
+             "2D DWT needs {} vertical chunks per strip, over the Tensix runtime-argument limit",
+             vertical.chunk_count);
 
     tt::tt_metal::KernelDescriptor::RTArgList writer_args;
     for (auto *output : io.outputs) {
