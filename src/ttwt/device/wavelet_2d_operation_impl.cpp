@@ -294,19 +294,16 @@ template <typename PlanPasses>
          tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM;
 }
 
-// Horizontal pass: rows per chunk divide 16 so a chunk stays in one face-row band. Prefer the
-// largest count that fits the set budget and still gives every core kMinChunks chunks.
-//
-// Each chunk pays a fixed per-route cost, so small images then stack more rows while that adds no
-// frame blocks. The forward stacks only until one chunk per core covers the image, since its
-// reader builds every row's x extension; the inverse stacks up to 8 rows, which also leaves fewer
-// cores to synchronize.
+// Horizontal pass: rows per chunk divide 16 so a chunk stays in one face-row band. Picks the
+// largest count that fits the set budget and gives every core kMinChunks chunks, then stacks more
+// rows while that adds no frame blocks (the forward only until one chunk per core covers the
+// image).
 template <typename MakeRows>
 [[nodiscard]] std::optional<AxisFramePlan>
 pick_rows_plan(MakeRows &&make_rows, const uint32_t height, const uint32_t cores,
                const uint64_t budget, const bool inverse) {
   constexpr uint32_t kMinChunks = 2;
-  constexpr uint32_t kMaxRows = 8; // more, smaller chunks pipeline better than 16-row ones
+  constexpr uint32_t kMaxRows = 8;
   const uint32_t target = std::max<uint32_t>(1, height / std::max<uint32_t>(1, cores * kMinChunks));
   std::optional<AxisFramePlan> picked;
   for (const uint32_t rows : {8U, 4U, 2U, 1U}) {
@@ -340,8 +337,8 @@ pick_rows_plan(MakeRows &&make_rows, const uint32_t height, const uint32_t cores
   return picked;
 }
 
-// Vertical pass: y chunks per strip, enough for kMinUnits units per core. The forward, where this
-// pass comes last, measured faster with a single wave of units once per-unit fixed costs dominate.
+// Vertical pass: y chunks per strip, enough for kMinUnits units per core, or a single wave of units
+// with single_wave.
 template <typename MakeStrips>
 [[nodiscard]] std::optional<AxisFramePlan>
 pick_strip_plan(MakeStrips &&make_strips, const size_t out_len, const uint32_t strip_planes,
@@ -407,8 +404,8 @@ build_workload_2d(tt::tt_metal::distributed::MeshDevice &mesh_device, const Prog
   std::vector<tt::tt_metal::CoreCoord> cores = wavelet_program_utils::select_row_major_cores(
       mesh_device, active, "2D active core count exceeds the worker grid");
   const auto core_set = core_range_set(cores);
-  // Pass 1 is interleaved (core k runs items k, k + cores, ...) so the cores' concurrent 64 B
-  // intermediate accesses share DRAM rows. Pass 0 stays contiguous: interleaving slows the inverse.
+  // Pass 1 is interleaved (core k runs items k, k + cores, ...) so concurrent 64 B intermediate
+  // accesses share DRAM rows; pass 0 stays contiguous.
   constexpr uint32_t interleave_mask = 0b10; // bit = pass
   const auto partition = [&](const uint32_t items, const uint32_t interleave) {
     std::vector<CoreChunkWork> work;
@@ -715,8 +712,8 @@ template <typename Scheme>
   io.geometry[lwt_2d_config::kImagePages] = tt::div_up(H, 32U) * tt::div_up(W, 32U);
   io.geometry[lwt_2d_config::kBandPages] = tt::div_up(cy, 32U) * tt::div_up(cx, 32U);
   io.geometry[lwt_2d_config::kImPagesPerImage] = im_pages_per_image;
-  // Column pages hold one parity's strip rows, padded to an odd multiple of 8 KiB: pitches like
-  // 128 / 256 / 320 KiB keep neighbouring pages on the same DRAM bank bits, so strips conflict.
+  // Column pages hold one parity's strip rows, padded to an odd multiple of 8 KiB so that
+  // neighbouring strips fall into different DRAM banks.
   constexpr uint32_t kColumnPageGranule = 8192;
   const uint32_t column_page_granules = tt::div_up(
       tt::div_up(H + difference_rows, 2U) * lwt_2d_config::kStripBytes, kColumnPageGranule);

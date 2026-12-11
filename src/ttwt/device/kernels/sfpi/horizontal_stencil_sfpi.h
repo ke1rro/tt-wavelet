@@ -31,7 +31,6 @@ inline void _horizontal_stencil_init() {
   addr_mod.set(ADDR_MOD_3);
   math::reset_counters(p_setrwc::SET_ABD_F);
 
-  // Enable all lanes
   TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
 }
 
@@ -49,10 +48,7 @@ inline void _horizontal_stencil_rotate_(std::uint32_t a_reg, std::uint32_t b_reg
   TTI_SFPENCC(0, 0, 0, sfpi::SFPENCC_MOD1_EU_R1);
 #elif defined(ARCH_BLACKHOLE)
   // Blackhole SFPSHFT2 defines SHFLSHR1 lane zero as zero; use ROR for both registers and select
-  // the halo explicitly. SFPAND MOD1_USE_VB is specified in
-  // tt-isa-documentation/BlackholeA0/TensixTile/TensixCoprocessor/SFPAND.md, Functional model.
-  // LTILEID is LREG15 with lane i equal to 2*i in
-  // tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_rand.h.
+  // the halo explicitly (LTILEID lane i holds 2 * i).
   TTI_SFPSHFT2(0, a_reg, a_reg, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
   TTI_SFPNOP;
   TTI_SFPSHFT2(0, b_reg, b_reg, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
@@ -179,10 +175,8 @@ inline void _horizontal_stencil_plus_base_aligned(const uint32_t h_packed[K],
 // recorded into REPLAY and run 16 times; ADDR_MOD_6 advances DEST by one group pair, ADDR_MOD_7
 // holds it.
 //
-// SFPLOAD / SFPLOADMACRO / SFPSTORE encode AddrMod in 3 bits on Blackhole but in 2 bits on
-// Wormhole, where ADDR_MOD_4..7 are reached through ADDR_MOD_SET_Base, as in the Wormhole LLK's
-// _llk_math_eltwise_sfpu_start_ / _done_. Passing ADDR_MOD_6 / 7 unchanged on Wormhole would select
-// ADDR_MOD_2 / 3 (the datacopy's) and spill bit 2 into Mod0.
+// SFPLOAD / SFPLOADMACRO / SFPSTORE encode AddrMod in 2 bits on Wormhole, where ADDR_MOD_4..7 are
+// reached through ADDR_MOD_SET_Base (3 bits on Blackhole).
 #if defined(ARCH_WORMHOLE)
 constexpr uint32_t kLmAddrModNext = ADDR_MOD_6 - 4; // with ADDR_MOD_SET_Base = 1
 constexpr uint32_t kLmAddrModHold = ADDR_MOD_7 - 4;
