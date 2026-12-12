@@ -395,8 +395,12 @@ struct FrameLayout {
       note(0, static_cast<int64_t>(chunk.reconstructed_even.begin) + delay_even, b);
       note(1, static_cast<int64_t>(chunk.reconstructed_odd.begin) + delay_odd, b);
     }
-    const int64_t c0 = round_down_to_residue(c_min[0], 0, 4);
-    const int64_t c1 = round_down_to_residue(c_min[1], 0, 4);
+    // Both frames start with a coefficient stream at datum = begin + canonical_start - c (mod 32,
+    // as frame bases and chunk starts are 32-aligned). c == canonical_start (mod 16) makes datum
+    // and begin congruent mod 16, i.e. the L1 and DRAM addresses congruent mod 64 B, so the reader
+    // can DMA the coefficients straight into the frames.
+    const int64_t c0 = round_down_to_residue(c_min[0], canonical_start, 16);
+    const int64_t c1 = round_down_to_residue(c_min[1], canonical_start, 16);
     const int64_t cs[2] = {c0, c1};
     int64_t extent = 0;
     for (const auto &chunk : chunk_plans) {

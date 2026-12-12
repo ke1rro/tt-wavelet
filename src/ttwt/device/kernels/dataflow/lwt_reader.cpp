@@ -222,7 +222,10 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
   primitives::release_cache(input_cache);
 }
 
-// Inverse: copy coefficients [input_begin, input_begin + output_length) into output_addr.
+// Inverse: copy coefficients [input_begin, input_begin + output_length) into output_addr. DRAM
+// pages start 64 B aligned, so element e sits at 4e (mod 64); when the frame address is congruent
+// (the planner arranges it) the NoC reads straight into the frame and the caller waits once.
+// Otherwise the values pass through staging and a scalar copy.
 template <uint32_t PageElements, typename InputAccessor>
 ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &input,
                              const uint32_t input_length, const uint32_t input_begin,
@@ -230,6 +233,23 @@ ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &i
                              const uint32_t cb_input_cache, const uint32_t input_page,
                              const uint32_t input_page_size,
                              const uint32_t staging_capacity_bytes) {
+  if (((output_addr - input_begin * (uint32_t)sizeof(float)) & 63U) == 0) {
+    Noc noc;
+    uint32_t page = input_page + input_begin / PageElements;
+    uint32_t offset = input_begin % PageElements;
+    uint32_t l1 = output_addr;
+    uint32_t remaining = output_length;
+    while (remaining != 0) {
+      const uint32_t n = PageElements - offset < remaining ? PageElements - offset : remaining;
+      noc.async_read(input, CoreLocalMem<uint32_t>(l1), n * (uint32_t)sizeof(float),
+                     {.page_id = page, .offset_bytes = offset * (uint32_t)sizeof(float)}, {});
+      l1 += n * (uint32_t)sizeof(float);
+      remaining -= n;
+      offset = 0;
+      ++page;
+    }
+    return;
+  }
   if (staging_capacity_bytes >= 256U * sizeof(float)) {
     constexpr uint32_t kMaxPiece = 8192U;
     const uint32_t half_bytes =
@@ -356,6 +376,7 @@ void kernel_main() {
       initialize_inverse<page_elements>(staging_addr, input1, coefficient_length, begin1, addr1,
                                         length1, cb_input_cache, input_page, input_page_size,
                                         staging_bytes);
+      noc_async_read_barrier();
     } else {
       const uint32_t input_length = input1_or_length;
       const uint32_t left_pad = input_length_or_left_pad;

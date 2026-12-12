@@ -138,17 +138,23 @@ ALWI void write_run(const DstAccessor &dst, const uint32_t output_page, const ui
   }
 }
 
-// out[2j] = first[j], out[2j + 1] = second[j] for one stick. Loads are grouped before the stores
-// so the in-order core keeps several L1 loads in flight.
-ALWI void interleave_stick(uint32_t *__restrict out, const uint32_t *__restrict first,
-                           const uint32_t *__restrict second) {
-#pragma GCC unroll 2
-  for (uint32_t j = 0; j < kStickWidth / 2U; j += 8U) {
-    const uint32_t a0 = first[j], a1 = first[j + 1], a2 = first[j + 2], a3 = first[j + 3];
-    const uint32_t a4 = first[j + 4], a5 = first[j + 5], a6 = first[j + 6], a7 = first[j + 7];
-    const uint32_t b0 = second[j], b1 = second[j + 1], b2 = second[j + 2], b3 = second[j + 3];
-    const uint32_t b4 = second[j + 4], b5 = second[j + 5], b6 = second[j + 6], b7 = second[j + 7];
-    uint32_t *o = out + 2U * j;
+// out[2j] = first[j], out[2j + 1] = second[j] for j < pairs (a multiple of 4). Software pipelined:
+// the next four values of each stream are loaded before the current eight are stored, so the
+// in-order core does not stall each store on its load. The last step loads (and discards) four
+// values past each stream (plain L1 reads). The stores go through a volatile pointer so they stay
+// in address order: the store queue only merges stores within 4 bytes of the previous one into a
+// 16 B block, and the compiler otherwise emits o[0], o[2], ... first, costing ~5 cycles a store.
+ALWI void interleave_run(uint32_t *out_ptr, const uint32_t *__restrict first,
+                         const uint32_t *__restrict second, const uint32_t pairs) {
+  volatile uint32_t *const out = out_ptr;
+  uint32_t a0 = first[0], a1 = first[1], a2 = first[2], a3 = first[3];
+  uint32_t b0 = second[0], b1 = second[1], b2 = second[2], b3 = second[3];
+#pragma GCC unroll 1
+  for (uint32_t j = 0; j < pairs; j += 4U) {
+    const uint32_t n0 = first[j + 4], n1 = first[j + 5], n2 = first[j + 6], n3 = first[j + 7];
+    const uint32_t m0 = second[j + 4], m1 = second[j + 5], m2 = second[j + 6];
+    const uint32_t m3 = second[j + 7];
+    volatile uint32_t *o = out + 2U * j;
     o[0] = a0;
     o[1] = b0;
     o[2] = a1;
@@ -157,14 +163,14 @@ ALWI void interleave_stick(uint32_t *__restrict out, const uint32_t *__restrict 
     o[5] = b2;
     o[6] = a3;
     o[7] = b3;
-    o[8] = a4;
-    o[9] = b4;
-    o[10] = a5;
-    o[11] = b5;
-    o[12] = a6;
-    o[13] = b6;
-    o[14] = a7;
-    o[15] = b7;
+    a0 = n0;
+    a1 = n1;
+    a2 = n2;
+    a3 = n3;
+    b0 = m0;
+    b1 = m1;
+    b2 = m2;
+    b3 = m3;
   }
 }
 
@@ -188,18 +194,27 @@ ALWI void write_interleaved(const DstAccessor &dst, const uint32_t output_page,
     const uint32_t staging = staging_base + half * kHalfSticks * kStickBytes;
     // The writes issued from this half two batches ago must have left L1.
     noc_async_writes_flushed();
-    for (uint32_t batch_stick = 0; batch_stick < batch_count; ++batch_stick) {
+    // Full sticks share the parity of left_pad (stick bases are even), so they form one run.
+    const uint32_t batch_signal = (first_stick + batch_begin) * kStickWidth;
+    const uint32_t full_sticks =
+        output_end >= batch_signal + batch_count * kStickWidth
+            ? batch_count
+            : (output_end > batch_signal ? (output_end - batch_signal) / kStickWidth : 0U);
+    if (full_sticks != 0) {
+      const uint32_t padded_base = left_pad + batch_signal;
+      const uint32_t split_base = padded_base / 2U;
+      auto *out = reinterpret_cast<uint32_t *>(staging);
+      if ((padded_base & 1U) == 0) {
+        interleave_run(out, even + split_base, odd + split_base, full_sticks * kStickWidth / 2U);
+      } else {
+        interleave_run(out, odd + split_base, even + split_base + 1U,
+                       full_sticks * kStickWidth / 2U);
+      }
+    }
+    for (uint32_t batch_stick = full_sticks; batch_stick < batch_count; ++batch_stick) {
       auto *out = reinterpret_cast<uint32_t *>(staging + batch_stick * kStickBytes);
       const uint32_t signal_base = (first_stick + batch_begin + batch_stick) * kStickWidth;
-      const uint32_t padded_base = left_pad + signal_base;
-      const uint32_t split_base = padded_base / 2U;
-      if (signal_base + kStickWidth <= output_end) {
-        if ((padded_base & 1U) == 0) {
-          interleave_stick(out, even + split_base, odd + split_base);
-        } else {
-          interleave_stick(out, odd + split_base, even + split_base + 1U);
-        }
-      } else {
+      {
         for (uint32_t lane = 0; lane < kStickWidth; ++lane) {
           const uint32_t signal_index = signal_base + lane;
           uint32_t value = 0;
