@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tt_stl/assert.hpp>
 #include <utility>
@@ -59,21 +60,34 @@ constexpr size_t kTensixRuntimeArgWordLimit = 4096;
 constexpr size_t kTensixReservedRuntimeArgWords = 2;
 constexpr uint32_t kIlwtInterleaveBatchSticks = 96;
 
+// A 1D device tensor is flat ([W] or [B,1,1,W]: one page per batch item, held by a single DRAM
+// bank) or paged ([S,P] or [B,1,S,P]: P values per page, P a multiple of 32, pages interleaved
+// across the DRAM banks). page_width is 0 for flat tensors.
 struct Logical1DShape {
   uint32_t batch_count{1};
   uint32_t length{0};
   bool rank_four{false};
+  uint32_t page_width{0};
 };
+
+[[nodiscard]] uint32_t paged_width(const uint32_t width, const char *tensor_name) {
+  TT_FATAL(width >= kStickWidth && width % kStickWidth == 0,
+           "{} paged shape requires a page width that is a positive multiple of {}, got {}",
+           tensor_name, kStickWidth, width);
+  TT_FATAL(width <= kMaxPageWidth, "{} page width {} exceeds the supported maximum {}", tensor_name,
+           width, kMaxPageWidth);
+  return width;
+}
 
 [[nodiscard]] Logical1DShape logical_1d_shape(const ttnn::Tensor &tensor, const char *tensor_name) {
   const auto &shape = tensor.logical_shape();
   if (shape.rank() == 2) {
-    TT_FATAL(shape[1] == kStickWidth, "{} stick-native rank-2 shape requires W == {}, got {}",
-             tensor_name, kStickWidth, shape[1]);
+    const uint32_t width = paged_width(shape[1], tensor_name);
     return Logical1DShape{
         .batch_count = 1,
-        .length = checked_u32(static_cast<uint64_t>(shape[0]) * shape[1], tensor_name),
+        .length = checked_u32(static_cast<uint64_t>(shape[0]) * width, tensor_name),
         .rank_four = false,
+        .page_width = width,
     };
   }
   if (shape.rank() == 1) {
@@ -83,19 +97,19 @@ struct Logical1DShape {
         .rank_four = false,
     };
   }
-  TT_FATAL(shape.rank() == 4,
-           "{} must have shape [S,32], [W], [B,1,S,32], or [B,1,1,W], got rank {}", tensor_name,
-           shape.rank());
+  TT_FATAL(shape.rank() == 4, "{} must have shape [S,P], [W], [B,1,S,P], or [B,1,1,W], got rank {}",
+           tensor_name, shape.rank());
   TT_FATAL(shape[0] > 0, "{} batch dimension must be positive", tensor_name);
   TT_FATAL(shape[1] == 1, "{} requires C == 1, got {}", tensor_name, shape[1]);
-  if (shape[3] == kStickWidth && shape[2] > 1) {
+  if (shape[2] > 1) {
+    const uint32_t width = paged_width(shape[3], tensor_name);
     return Logical1DShape{
         .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
-        .length = checked_u32(static_cast<uint64_t>(shape[2]) * shape[3], tensor_name),
+        .length = checked_u32(static_cast<uint64_t>(shape[2]) * width, tensor_name),
         .rank_four = true,
+        .page_width = width,
     };
   }
-  TT_FATAL(shape[2] == 1, "{} requires H == 1, got {}", tensor_name, shape[2]);
   return Logical1DShape{
       .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
       .length = checked_u32(shape[3], tensor_name),
@@ -103,26 +117,33 @@ struct Logical1DShape {
   };
 }
 
-[[nodiscard]] Logical1DShape logical_1d_signal_shape(const ttnn::Tensor &tensor,
-                                                     const char *tensor_name) {
-  const auto &shape = tensor.logical_shape();
-  if (shape.rank() == 1) {
-    return Logical1DShape{
-        .batch_count = 1,
-        .length = checked_u32(shape[0], tensor_name),
-        .rank_four = false,
-    };
+// The forward input's signal length: the whole flat tensor, or for a paged tensor the
+// input_length leading values (default all S * P), which must reach into the last page.
+[[nodiscard]] Logical1DShape forward_input_shape(const ttnn::Tensor &tensor,
+                                                 const std::optional<uint32_t> &input_length,
+                                                 const char *tensor_name) {
+  Logical1DShape shape = logical_1d_shape(tensor, tensor_name);
+  if (!input_length.has_value()) {
+    return shape;
   }
-  TT_FATAL(shape.rank() == 4, "{} must have shape [W] or [B,1,1,W], got rank {}", tensor_name,
-           shape.rank());
-  TT_FATAL(shape[0] > 0, "{} batch dimension must be positive", tensor_name);
-  TT_FATAL(shape[1] == 1, "{} requires C == 1, got {}", tensor_name, shape[1]);
-  TT_FATAL(shape[2] == 1, "{} requires H == 1, got {}", tensor_name, shape[2]);
-  return Logical1DShape{
-      .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
-      .length = checked_u32(shape[3], tensor_name),
-      .rank_four = true,
-  };
+  if (shape.page_width == 0) {
+    TT_FATAL(*input_length == shape.length,
+             "{} input_length {} must equal the flat tensor length {}", tensor_name, *input_length,
+             shape.length);
+    return shape;
+  }
+  TT_FATAL(*input_length <= shape.length && *input_length + shape.page_width > shape.length,
+           "{} input_length {} must lie in the last page of the paged tensor ({} values, {} per "
+           "page)",
+           tensor_name, *input_length, shape.length, shape.page_width);
+  shape.length = *input_length;
+  return shape;
+}
+
+// Coefficients may carry up to one page of unused tail values (one stick for flat tensors, which
+// accepts a flattened stick-native output).
+[[nodiscard]] uint32_t coefficient_page_width(const Logical1DShape &shape) {
+  return shape.page_width != 0 ? shape.page_width : kStickWidth;
 }
 
 [[nodiscard]] uint32_t pages_per_batch_item(const ttnn::Tensor &tensor, const uint32_t batch_count,
@@ -166,18 +187,19 @@ void validate_1d_tensor(const ttnn::Tensor &tensor, const char *tensor_name) {
            tensor_name, tensor.buffer()->size(), physical_bytes);
 }
 
+// Outputs are paged with the input's page width, or 32-value (128 B) pages for flat inputs.
 [[nodiscard]] tt::tt_metal::TensorSpec output_spec_1d(const Logical1DShape &input_shape,
                                                       const uint32_t length,
                                                       const ttnn::MemoryConfig &memory_config) {
-  const uint32_t stick_count =
-      checked_u32(tt::div_up(length, kStickWidth), "1D wavelet output stick count");
+  const uint32_t width = input_shape.page_width != 0 ? input_shape.page_width : kStickWidth;
+  const uint32_t page_count = checked_u32(tt::div_up(length, width), "1D wavelet output pages");
   const ttnn::Shape output_shape =
-      input_shape.rank_four ? ttnn::Shape({input_shape.batch_count, 1, stick_count, kStickWidth})
-                            : ttnn::Shape({stick_count, kStickWidth});
+      input_shape.rank_four ? ttnn::Shape({input_shape.batch_count, 1, page_count, width})
+                            : ttnn::Shape({page_count, width});
   return tt::tt_metal::TensorSpec(
-      output_shape, tt::tt_metal::TensorLayout(
-                        ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
-                        memory_config, tt::tt_metal::Alignment{kStickWidth}));
+      output_shape, tt::tt_metal::TensorLayout(ttnn::DataType::FLOAT32,
+                                               tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                               memory_config, tt::tt_metal::Alignment{width}));
 }
 
 void validate_preallocated_output(const ttnn::Tensor &output,
@@ -211,8 +233,12 @@ constexpr uint32_t kInterleaveCb = tt::CBIndex::c_9;
 constexpr uint32_t kStagingBytes = 4U * 1024U + 256U; // 4 KiB DMA piece + 256 B reader slack
 constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 
-// Two frame sets double-buffer chunks so reader, compute and writer overlap.
-[[nodiscard]] uint32_t frame_sets() { return 2; }
+// Frame sets in flight: with three, the reader fills one chunk while compute and the writer work on
+// the two before it.
+#ifndef TTWT_1D_FRAME_SETS
+#define TTWT_1D_FRAME_SETS 3
+#endif
+[[nodiscard]] uint32_t frame_sets() { return TTWT_1D_FRAME_SETS; }
 
 // Chunks per core: enough to overlap the pipeline stages, but each chunk must be long enough to
 // amortize its fixed per-route and per-chunk costs. The inverse also caps chunk length.
@@ -270,7 +296,8 @@ struct ProgramInputs {
     add_circular_buffer(descriptor, cores, cb, sets, l1_alignment_bytes);
   }
   add_circular_buffer(descriptor, cores, kRouteCb, 1, l1_alignment_bytes);
-  add_circular_buffer(descriptor, cores, kStagingCb, 1, kStagingBytes);
+  // Two staging buffers of kStagingBytes each (see pipelined_pieces in the reader).
+  add_circular_buffer(descriptor, cores, kStagingCb, 1, 2U * kStagingBytes);
   add_circular_buffer(descriptor, cores, kReaderConfigCb, 1,
                       device_protocol::kLwtChunkConfigPageBytes);
   add_circular_buffer(descriptor, cores, kWriterConfigCb, 1,
@@ -410,7 +437,8 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
                        const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   auto &mesh_device = *tensor_args.input.device();
   const auto &input_buffer = *tensor_args.input.buffer();
-  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const Logical1DShape input_shape =
+      forward_input_shape(tensor_args.input, operation_attributes.input_length, "DWT input");
   const SignalBuffer input{
       .length = input_shape.length,
       .stick_width = kStickWidth,
@@ -497,7 +525,7 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
       logical_1d_shape(tensor_args.approximation, "IDWT approximation");
   const LiftingInversePlan full_plan = make_inverse_lifting_plan<Scheme>(
       operation_attributes.original_length, coefficient_shape.length,
-      operation_attributes.boundary_mode);
+      operation_attributes.boundary_mode, coefficient_page_width(coefficient_shape));
   TT_FATAL(frame_plan_supported(full_plan.forward_trace),
            "IDWT original length {} is too short for {}: a lifting step needs more samples than "
            "one split stream holds",
@@ -570,7 +598,8 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
 void validate_forward_inputs(const Lwt1DParams &operation_attributes,
                              const Lwt1DInputs &tensor_args) {
   validate_1d_tensor(tensor_args.input, "DWT input");
-  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const Logical1DShape input_shape =
+      forward_input_shape(tensor_args.input, operation_attributes.input_length, "DWT input");
   validate_output_memory_config(operation_attributes.output_memory_config, "DWT");
   TT_FATAL(operation_attributes.scheme_id != SchemeId::kUnknown,
            "DWT received an invalid wavelet scheme identifier");
@@ -629,11 +658,12 @@ void validate_inverse_inputs(const Ilwt1DParams &operation_attributes,
 
   const uint32_t expected_coefficient_length =
       dwt_coefficient_length(operation_attributes.original_length, operation_attributes.scheme_id);
+  const uint32_t page_width = coefficient_page_width(coefficient_shape);
   const bool coefficient_length_valid =
       coefficient_shape.length == expected_coefficient_length ||
       (coefficient_shape.length >= expected_coefficient_length &&
-       coefficient_shape.length % kStickWidth == 0 &&
-       coefficient_shape.length - expected_coefficient_length < kStickWidth);
+       coefficient_shape.length % page_width == 0 &&
+       coefficient_shape.length - expected_coefficient_length < page_width);
   TT_FATAL(coefficient_length_valid,
            "IDWT coefficient length {} does not match expected length {} for original length {}",
            coefficient_shape.length, expected_coefficient_length,
@@ -673,7 +703,8 @@ void validate_lwt_1d(const Lwt1DParams &operation_attributes, const Lwt1DInputs 
 
 Lwt1DOutputSpecs compute_lwt_1d_output_specs(const Lwt1DParams &operation_attributes,
                                              const Lwt1DInputs &tensor_args) {
-  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const Logical1DShape input_shape =
+      forward_input_shape(tensor_args.input, operation_attributes.input_length, "DWT input");
   const uint32_t coefficient_length =
       dwt_coefficient_length(input_shape.length, operation_attributes.scheme_id);
   auto spec =

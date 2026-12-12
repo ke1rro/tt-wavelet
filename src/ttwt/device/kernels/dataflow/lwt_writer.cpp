@@ -4,8 +4,10 @@
 
 // 1D lifting writer: per chunk, wait for compute, write the final streams from the frames to
 // DRAM, then release the frame set to the reader.
-//   forward: both bands are stick-aligned frame runs, one NoC write per 128 B stick.
+//   forward: both bands are stick-aligned frame runs written to the output pages.
 //   inverse: the reconstructed even/odd frames are interleaved into output sticks.
+// Outputs are paged [S,P] tensors, P a multiple of 32: one NoC write per 128 B stick for P == 32,
+// otherwise one write per page segment of a run.
 
 #include <cstdint>
 
@@ -102,18 +104,37 @@ ALWI void write_sticks(const DstAccessor &dst, const uint32_t first_page, const 
   }
 }
 
-// Writes band elements [out_begin, out_begin + length) from a stick-aligned L1 run.
-template <typename DstAccessor>
-ALWI void write_band(const DstAccessor &dst, const uint32_t output_page, const uint32_t l1_addr,
-                     const uint32_t out_begin, const uint32_t length) {
-  const uint32_t first_stick = out_begin / kStickWidth;
-  const uint32_t full_sticks = length / kStickWidth;
-  write_sticks(dst, output_page + first_stick, l1_addr, full_sticks);
-  const uint32_t tail = length - full_sticks * kStickWidth;
-  if (tail != 0) {
-    Noc noc;
-    noc.async_write(CoreLocalMem<uint32_t>(l1_addr + full_sticks * kStickBytes), dst,
-                    tail * sizeof(float), {}, {.page_id = output_page + first_stick + full_sticks});
+// Writes elements [begin, begin + length) of one batch item from contiguous L1 at l1_addr. begin
+// is stick aligned; only the final write of a run may be shorter than a stick.
+template <uint32_t PageElements, typename DstAccessor>
+ALWI void write_run(const DstAccessor &dst, const uint32_t output_page, const uint32_t l1_addr,
+                    const uint32_t begin, const uint32_t length) {
+  static_assert(PageElements % kStickWidth == 0, "output pages hold whole sticks");
+  Noc noc;
+  if constexpr (PageElements == kStickWidth) {
+    const uint32_t first_stick = begin / kStickWidth;
+    const uint32_t full_sticks = length / kStickWidth;
+    write_sticks(dst, output_page + first_stick, l1_addr, full_sticks);
+    const uint32_t tail = length - full_sticks * kStickWidth;
+    if (tail != 0) {
+      noc.async_write(CoreLocalMem<uint32_t>(l1_addr + full_sticks * kStickBytes), dst,
+                      tail * sizeof(float), {},
+                      {.page_id = output_page + first_stick + full_sticks});
+    }
+  } else {
+    uint32_t page = output_page + begin / PageElements;
+    uint32_t offset = begin % PageElements;
+    uint32_t l1 = l1_addr;
+    uint32_t remaining = length;
+    while (remaining != 0) {
+      const uint32_t n = PageElements - offset < remaining ? PageElements - offset : remaining;
+      noc.async_write(CoreLocalMem<uint32_t>(l1), dst, n * (uint32_t)sizeof(float), {},
+                      {.page_id = page, .offset_bytes = offset * (uint32_t)sizeof(float)});
+      l1 += n * (uint32_t)sizeof(float);
+      remaining -= n;
+      offset = 0;
+      ++page;
+    }
   }
 }
 
@@ -149,7 +170,7 @@ ALWI void interleave_stick(uint32_t *__restrict out, const uint32_t *__restrict 
 
 // out[n] comes from split index (left_pad + n) / 2 of the even or odd frame by the parity of
 // left_pad + n; output_begin is stick aligned. One staging half fills while the other drains.
-template <uint32_t BatchSticks, typename DstAccessor>
+template <uint32_t BatchSticks, uint32_t PageElements, typename DstAccessor>
 ALWI void write_interleaved(const DstAccessor &dst, const uint32_t output_page,
                             const uint32_t cb_interleave, const uint32_t left_pad,
                             const uint32_t *even, const uint32_t *odd, const uint32_t output_begin,
@@ -191,7 +212,8 @@ ALWI void write_interleaved(const DstAccessor &dst, const uint32_t output_page,
         }
       }
     }
-    write_sticks(dst, output_page + first_stick + batch_begin, staging, batch_count);
+    write_run<PageElements>(dst, output_page, staging, (first_stick + batch_begin) * kStickWidth,
+                            batch_count * kStickWidth);
     half ^= 1U;
   }
 }
@@ -218,6 +240,7 @@ void kernel_main() {
   constexpr uint32_t output_page_size = get_compile_time_arg_val(5);
   constexpr uint32_t interleave_batch_sticks = get_compile_time_arg_val(6);
   constexpr bool inverse = get_compile_time_arg_val(7) != 0;
+  constexpr uint32_t page_elements = output_page_size / sizeof(float);
   constexpr auto config_args = TensorAccessorArgs<8>();
   constexpr auto output_args = TensorAccessorArgs<config_args.next_compile_time_args_offset()>();
 
@@ -228,6 +251,7 @@ void kernel_main() {
   const auto output1 = TensorAccessor(output_args, output1_addr, output_page_size);
   Noc noc;
 
+  uint32_t set = 0;
   for (uint32_t local_chunk = 0; local_chunk < chunk_count; ++local_chunk) {
     const uint32_t global_work_item = chunk_begin + local_chunk;
     const uint32_t batch_index = global_work_item / chunks_per_sample;
@@ -237,7 +261,8 @@ void kernel_main() {
     load_chunk_words(config_args, chunk_config_addr, cb_config, global_chunk, words);
 
     done_buffer.wait_front(1);
-    const uint32_t frames_addr = frames_base + (sets > 1 ? (local_chunk & 1U) * set_bytes : 0U);
+    const uint32_t frames_addr = frames_base + set * set_bytes;
+    set = set + 1U == sets ? 0U : set + 1U;
     if constexpr (inverse) {
       // Indexed by split index: element s lives at frame offset (offset + s - begin).
       const uint32_t even_addr =
@@ -248,13 +273,16 @@ void kernel_main() {
           (words[kOddFrameDatum] + words[kOddOffset] - words[kOddBegin]) * sizeof(float);
       const auto *even = reinterpret_cast<const uint32_t *>(even_addr);
       const auto *odd = reinterpret_cast<const uint32_t *>(odd_addr);
-      write_interleaved<interleave_batch_sticks>(output0, output_page, cb_interleave, left_pad,
-                                                 even, odd, words[kOutBegin], words[kOutLength]);
+      write_interleaved<interleave_batch_sticks, page_elements>(
+          output0, output_page, cb_interleave, left_pad, even, odd, words[kOutBegin],
+          words[kOutLength]);
     } else {
-      write_band(output0, output_page, frames_addr + words[kFinalEvenDatum] * sizeof(float),
-                 words[kOutBegin], words[kOutLength]);
-      write_band(output1, output_page, frames_addr + words[kFinalOddDatum] * sizeof(float),
-                 words[kOutBegin], words[kOutLength]);
+      write_run<page_elements>(output0, output_page,
+                               frames_addr + words[kFinalEvenDatum] * sizeof(float),
+                               words[kOutBegin], words[kOutLength]);
+      write_run<page_elements>(output1, output_page,
+                               frames_addr + words[kFinalOddDatum] * sizeof(float),
+                               words[kOutBegin], words[kOutLength]);
       // Frames may be refilled once the writes have left L1; acks are awaited at the end.
       noc_async_writes_flushed();
     }

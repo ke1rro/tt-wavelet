@@ -627,8 +627,11 @@ template <typename Scheme> void lwt_compute() {
   const uint32_t block_count0 = get_common_arg_val<uint32_t>(0);
   const uint32_t block_count1 = LWT_PHASES > 1 ? get_common_arg_val<uint32_t>(phase1_offset) : 0U;
   const uint32_t chunk_count = phase0_chunks + phase1_chunks;
+  // Chunk i uses frame set i % sets.
+  uint32_t set = 0;
   for (uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
-    g_set_pages = sets > 1 ? (chunk & 1U) * set_pages : 0U;
+    g_set_pages = set * set_pages;
+    set = set + 1U == sets ? 0U : set + 1U;
     if (chunk < phase0_chunks) {
       g_args_offset = 0;
       run_static_steps<Scheme, kInlineTerminalScale, kInlineInverseScale, kInlineInverseScale,

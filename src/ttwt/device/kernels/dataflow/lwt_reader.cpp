@@ -45,18 +45,54 @@ ALWI const uint32_t *load_chunk_config(const ConfigAccessor &config, const uint3
   return reinterpret_cast<const uint32_t *>(config_buffer.get_read_ptr());
 }
 
-// Bulk reads go through staging one piece at a time (read, barrier, copy out). Not double
-// buffered: all cores read the same single-page input bank, so more in flight only adds queueing.
+// Bulk reads go through two staging buffers: piece k + 1 is read (transaction id 1 + (k + 1) % 2)
+// while piece k is copied out, so the copy overlaps the DRAM latency.
 #ifndef LWT_PIECE_BYTES
 #define LWT_PIECE_BYTES (4U * 1024U)
 #endif
 template <typename Issue, typename Process>
-ALWI void serial_pieces(const uint32_t piece_count, const uint32_t staging_addr, Issue &&issue,
-                        Process &&process) {
+ALWI void pipelined_pieces(const uint32_t piece_count, const uint32_t staging_addr,
+                           const uint32_t staging_stride, Issue &&issue, Process &&process) {
+  if (piece_count == 0) {
+    return;
+  }
+  noc_async_read_set_trid(1);
+  issue(0, staging_addr);
   for (uint32_t piece = 0; piece < piece_count; ++piece) {
-    issue(piece, staging_addr);
-    noc_async_read_barrier();
-    process(piece, staging_addr);
+    const uint32_t buffer = piece & 1U;
+    if (piece + 1U < piece_count) {
+      noc_async_read_set_trid(2U - buffer);
+      issue(piece + 1U, staging_addr + (buffer ^ 1U) * staging_stride);
+    }
+    noc_async_read_barrier_with_trid(1U + buffer);
+    process(piece, staging_addr + buffer * staging_stride);
+  }
+  noc_async_read_set_trid(0);
+}
+
+// Reads source elements [begin, begin + words) of one batch item into contiguous L1 at dst.
+// PageElements values per page: a flat [W] source is one page, a paged [S,P] source has P values
+// per page spread across the DRAM banks, so the run is split at page boundaries. begin and words
+// are multiples of 16 (64 B) and paged boundaries are multiples of 32, so the part past a paged
+// boundary is at least 16 words. Less than that is the round-up slack past the end of a flat page,
+// which stays one read from that page as the allocation is 64 B aligned.
+template <uint32_t PageElements, typename InputAccessor>
+ALWI void read_run(const InputAccessor &input, const uint32_t first_page, const uint32_t dst,
+                   const uint32_t begin, uint32_t words) {
+  Noc noc;
+  uint32_t page = first_page + begin / PageElements;
+  uint32_t offset = begin % PageElements;
+  uint32_t l1 = dst;
+  while (words != 0) {
+    const uint32_t room = PageElements - offset;
+    const uint32_t n = room + 16U <= words ? room : words;
+    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+        input, CoreLocalMem<uint32_t>(l1), n * (uint32_t)sizeof(float),
+        {.page_id = page, .offset_bytes = offset * (uint32_t)sizeof(float)}, {});
+    l1 += n * (uint32_t)sizeof(float);
+    words -= n;
+    offset = 0;
+    ++page;
   }
 }
 
@@ -76,7 +112,8 @@ ALWI primitives::StickReadCache make_cache(const uint32_t cb_input_cache, const 
 
 // Forward: writes even[even_begin, even_end) and odd[odd_begin, odd_end) of the padded split
 // input to even_addr / odd_addr. Interior indices use bulk reads; edge indices read per sample.
-template <ttwt::operations::wavelet::BoundaryMode Boundary, typename InputAccessor>
+template <ttwt::operations::wavelet::BoundaryMode Boundary, uint32_t PageElements,
+          typename InputAccessor>
 ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_addr,
                              const uint32_t odd_addr, const uint32_t cb_input_cache,
                              const uint32_t input_length, const uint32_t left_pad,
@@ -101,9 +138,7 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
     f0 = f0 > s_lo ? f0 : s_lo;
     uint32_t f1 = even_end < odd_end ? even_end : odd_end;
     f1 = f1 < s_hi ? f1 : s_hi;
-    // Bulk reads need one contiguous input page ([W] or [B,1,1,W]).
-    const bool single_page_input = input_page_size / sizeof(float) >= input_length;
-    if (single_page_input && f1 > f0 + 64U && staging_capacity_bytes >= 64U * sizeof(float)) {
+    if (f1 > f0 + 64U && staging_capacity_bytes >= 64U * sizeof(float)) {
       fast_begin = f0;
       fast_end = f1;
     }
@@ -123,18 +158,15 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
           (capacity_pairs < kMaxPiecePairs ? capacity_pairs : kMaxPiecePairs) & ~15U;
       const uint32_t total_pairs = fast_end - fast_begin;
       const uint32_t piece_count = (total_pairs + piece_pairs - 1U) / piece_pairs;
-      Noc noc;
-      serial_pieces(
-          piece_count, staging_addr,
+      pipelined_pieces(
+          piece_count, staging_addr, staging_capacity_bytes,
           [&](const uint32_t piece, const uint32_t dst) {
             const uint32_t split = fast_begin + piece * piece_pairs;
             const uint32_t pairs = fast_end - split < piece_pairs ? fast_end - split : piece_pairs;
             const uint32_t sample = 2U * split - left_pad;
             const uint32_t aligned = sample & ~15U;
             const uint32_t words = (sample - aligned + 2U * pairs + 15U) & ~15U;
-            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                input, CoreLocalMem<uint32_t>(dst), words * sizeof(float),
-                {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
+            read_run<PageElements>(input, input_page, dst, aligned, words);
           },
           [&](const uint32_t piece, const uint32_t src) {
             const uint32_t split = fast_begin + piece * piece_pairs;
@@ -151,21 +183,23 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
               const uint32_t v4 = q[4], v5 = q[5], v6 = q[6], v7 = q[7];
               const uint32_t v8 = q[8], v9 = q[9], v10 = q[10], v11 = q[11];
               const uint32_t v12 = q[12], v13 = q[13], v14 = q[14], v15 = q[15];
+              // One stream at a time: the store queue only merges consecutive stores into the
+              // same 16 B block, and an unmerged store costs about five cycles.
               e[k] = v0;
-              o[k] = v1;
               e[k + 1] = v2;
-              o[k + 1] = v3;
               e[k + 2] = v4;
-              o[k + 2] = v5;
               e[k + 3] = v6;
-              o[k + 3] = v7;
               e[k + 4] = v8;
-              o[k + 4] = v9;
               e[k + 5] = v10;
-              o[k + 5] = v11;
               e[k + 6] = v12;
-              o[k + 6] = v13;
               e[k + 7] = v14;
+              o[k] = v1;
+              o[k + 1] = v3;
+              o[k + 2] = v5;
+              o[k + 3] = v7;
+              o[k + 4] = v9;
+              o[k + 5] = v11;
+              o[k + 6] = v13;
               o[k + 7] = v15;
             }
             for (; k < pairs; ++k) {
@@ -189,7 +223,7 @@ ALWI void initialize_forward(const InputAccessor &input, const uint32_t even_add
 }
 
 // Inverse: copy coefficients [input_begin, input_begin + output_length) into output_addr.
-template <typename InputAccessor>
+template <uint32_t PageElements, typename InputAccessor>
 ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &input,
                              const uint32_t input_length, const uint32_t input_begin,
                              const uint32_t output_addr, const uint32_t output_length,
@@ -197,7 +231,6 @@ ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &i
                              const uint32_t input_page_size,
                              const uint32_t staging_capacity_bytes) {
   if (staging_capacity_bytes >= 256U * sizeof(float)) {
-    constexpr uint32_t kStick = ttwt::operations::wavelet::device_protocol::kStickBytes;
     constexpr uint32_t kMaxPiece = 8192U;
     const uint32_t half_bytes =
         (staging_capacity_bytes < LWT_PIECE_BYTES + 256U ? staging_capacity_bytes - 256U
@@ -206,35 +239,21 @@ ALWI void initialize_inverse(const uint32_t staging_addr, const InputAccessor &i
     const uint32_t capacity_piece = (half_bytes / sizeof(float) - 64U) & ~15U;
     const uint32_t piece = capacity_piece < kMaxPiece ? capacity_piece : kMaxPiece;
     const uint32_t piece_count = (output_length + piece - 1U) / piece;
-    Noc noc;
-    serial_pieces(
-        piece_count, staging_addr,
+    pipelined_pieces(
+        piece_count, staging_addr, staging_capacity_bytes,
         [&](const uint32_t k, const uint32_t dst) {
           const uint32_t index = k * piece;
           const uint32_t n = output_length - index < piece ? output_length - index : piece;
           const uint32_t first = input_begin + index;
-          if (input_page_size == kStick) {
-            const uint32_t first_stick = first / 32U;
-            const uint32_t last_stick = (first + n + 31U) / 32U;
-            for (uint32_t st = first_stick; st < last_stick; ++st) {
-              noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                  input, CoreLocalMem<uint32_t>(dst + (st - first_stick) * kStick), kStick,
-                  {.page_id = input_page + st, .offset_bytes = 0}, {});
-            }
-          } else {
-            const uint32_t aligned = first & ~15U;
-            const uint32_t words = (first - aligned + n + 15U) & ~15U;
-            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                input, CoreLocalMem<uint32_t>(dst), words * sizeof(float),
-                {.page_id = input_page, .offset_bytes = aligned * (uint32_t)sizeof(float)}, {});
-          }
+          const uint32_t aligned = first & ~15U;
+          read_run<PageElements>(input, input_page, dst, aligned,
+                                 (first - aligned + n + 15U) & ~15U);
         },
         [&](const uint32_t k, const uint32_t src) {
           const uint32_t index = k * piece;
           const uint32_t n = output_length - index < piece ? output_length - index : piece;
           const uint32_t first = input_begin + index;
-          const uint32_t skip = input_page_size == kStick ? first % 32U : first & 15U;
-          const uint32_t *__restrict in = reinterpret_cast<const uint32_t *>(src) + skip;
+          const uint32_t *__restrict in = reinterpret_cast<const uint32_t *>(src) + (first & 15U);
           uint32_t *__restrict dst = reinterpret_cast<uint32_t *>(output_addr) + index;
           uint32_t j = 0;
           for (; j + 8U <= n; j += 8U) {
@@ -275,7 +294,8 @@ void kernel_main() {
   const uint32_t chunk_count = get_arg_val<uint32_t>(5);
   const uint32_t chunks_per_sample = get_arg_val<uint32_t>(6);
   const uint32_t input_pages_per_sample = get_arg_val<uint32_t>(7);
-  // Chunk i uses frame set i % sets; with two sets chunk i + 1 is filled while chunk i drains.
+  // Chunk i uses frame set i % sets, so up to sets chunks are in flight across reader, compute and
+  // writer.
   const uint32_t sets = get_arg_val<uint32_t>(8);
   const uint32_t set_bytes = get_arg_val<uint32_t>(9);
 
@@ -292,6 +312,8 @@ void kernel_main() {
   constexpr uint32_t input_page_size = get_compile_time_arg_val(9);
   static_assert(ttwt::operations::wavelet::is_supported_lwt_boundary_mode(boundary_mode),
                 "Unsupported LWT boundary mode");
+  // Flat [W] inputs have one page per batch item; paged [S,P] inputs have P values per page.
+  constexpr uint32_t page_elements = input_page_size / sizeof(float);
   constexpr auto config_args = TensorAccessorArgs<10>();
   constexpr auto input0_args = TensorAccessorArgs<config_args.next_compile_time_args_offset()>();
   constexpr auto input1_args = TensorAccessorArgs<input0_args.next_compile_time_args_offset()>();
@@ -303,12 +325,14 @@ void kernel_main() {
   const uint32_t frames_base = CircularBuffer(cb_frames).get_write_ptr();
   const uint32_t staging_addr = CircularBuffer(cb_staging).get_write_ptr();
 
+  uint32_t set = 0;
   for (uint32_t local_chunk = 0; local_chunk < chunk_count; ++local_chunk) {
     if (local_chunk >= sets) {
       free_buffer.wait_front(1);
       free_buffer.pop_front(1);
     }
-    const uint32_t frames_addr = frames_base + (sets > 1 ? (local_chunk & 1U) * set_bytes : 0U);
+    const uint32_t frames_addr = frames_base + set * set_bytes;
+    set = set + 1U == sets ? 0U : set + 1U;
     const uint32_t global_work_item = chunk_begin + local_chunk;
     const uint32_t batch_index = global_work_item / chunks_per_sample;
     const uint32_t global_chunk = global_work_item - batch_index * chunks_per_sample;
@@ -326,16 +350,18 @@ void kernel_main() {
     if constexpr (inverse) {
       const auto input1 = TensorAccessor(input1_args, input1_or_length, input_page_size);
       const uint32_t coefficient_length = input_length_or_left_pad;
-      initialize_inverse(staging_addr, input0, coefficient_length, begin0, addr0, length0,
-                         cb_input_cache, input_page, input_page_size, staging_bytes);
-      initialize_inverse(staging_addr, input1, coefficient_length, begin1, addr1, length1,
-                         cb_input_cache, input_page, input_page_size, staging_bytes);
+      initialize_inverse<page_elements>(staging_addr, input0, coefficient_length, begin0, addr0,
+                                        length0, cb_input_cache, input_page, input_page_size,
+                                        staging_bytes);
+      initialize_inverse<page_elements>(staging_addr, input1, coefficient_length, begin1, addr1,
+                                        length1, cb_input_cache, input_page, input_page_size,
+                                        staging_bytes);
     } else {
       const uint32_t input_length = input1_or_length;
       const uint32_t left_pad = input_length_or_left_pad;
-      initialize_forward<boundary_mode>(input0, addr0, addr1, cb_input_cache, input_length,
-                                        left_pad, begin0, length0, begin1, length1, input_page,
-                                        input_page_size, staging_addr, staging_bytes);
+      initialize_forward<boundary_mode, page_elements>(
+          input0, addr0, addr1, cb_input_cache, input_length, left_pad, begin0, length0, begin1,
+          length1, input_page, input_page_size, staging_addr, staging_bytes);
     }
     ready_buffer.reserve_back(1);
     ready_buffer.push_back(1);

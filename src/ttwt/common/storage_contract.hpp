@@ -11,6 +11,8 @@ namespace ttwt::operations::wavelet {
 
 inline constexpr uint32_t kStickWidth = 32;
 inline constexpr uint32_t kStickPageBytes = kStickWidth * sizeof(float);
+// Paged 1D tensors ([S,P]) hold P values per page, P a positive multiple of kStickWidth.
+inline constexpr uint32_t kMaxPageWidth = 8192;
 inline constexpr uint32_t kMaxSignedDeviceIndex =
     static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
 inline constexpr uint32_t kMax2DLogicalExtent = kMaxSignedDeviceIndex / 2;

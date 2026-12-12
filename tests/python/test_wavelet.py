@@ -395,6 +395,103 @@ def test_batched_1d_explicit_valid_length_and_page_contract(
     assert_fp32_close(reconstructed_valid.reshape(signal.shape), signal)
 
 
+def to_device_paged_1d(
+    device: ttnn.MeshDevice, signal: torch.Tensor, page_width: int
+) -> ttnn.Tensor:
+    """Upload [N] or [B,1,1,N] as zero-padded [S,P] or [B,1,S,P] pages."""
+    batched = signal.ndim == 4
+    flat = signal.reshape(signal.shape[0] if batched else 1, -1)
+    pages = (flat.shape[-1] + page_width - 1) // page_width
+    padded = torch.zeros(flat.shape[0], pages * page_width, dtype=torch.float32)
+    padded[:, : flat.shape[-1]] = flat
+    shape = (flat.shape[0], 1, pages, page_width) if batched else (pages, page_width)
+    return to_device_1d(device, padded.reshape(shape))
+
+
+def paged_shape(valid_length: int, page_width: int, batch: int | None = None) -> tuple[int, ...]:
+    pages = (valid_length + page_width - 1) // page_width
+    return (pages, page_width) if batch is None else (batch, 1, pages, page_width)
+
+
+@pytest.mark.parametrize("page_width", [32, 64, 256, 1024])
+@pytest.mark.parametrize("length", [37, 1024, 4097, 70001])
+@pytest.mark.parametrize("wavelet", ["db1", "bior2.8", "coif17"])
+def test_paged_1d_matches_pywavelets_and_flat(
+    device: ttnn.MeshDevice, page_width: int, length: int, wavelet: str
+) -> None:
+    signal = torch.sin(torch.arange(length, dtype=torch.float32) * 0.0173) + torch.cos(
+        torch.arange(length, dtype=torch.float32) * 0.29
+    )
+    paged_input = to_device_paged_1d(device, signal, page_width)
+    approximation, detail = ttwt.dwt(paged_input, wavelet, input_length=length)
+    coefficient_length = ttwt.dwt_coeff_len(length, wavelet)
+    assert tuple(approximation.shape) == paged_shape(coefficient_length, page_width)
+    assert tuple(detail.shape) == paged_shape(coefficient_length, page_width)
+    assert approximation.buffer_page_size() == page_width * torch.float32.itemsize
+
+    approximation_ref, detail_ref = pywt.dwt(signal.numpy(), wavelet, mode="symmetric")
+    assert_fp32_close_1d(approximation, torch.from_numpy(approximation_ref))
+    assert_fp32_close_1d(detail, torch.from_numpy(detail_ref))
+
+    # Paged and flat inputs run the same lifting arithmetic.
+    flat_approximation, flat_detail = ttwt.dwt(to_device_1d(device, signal), wavelet)
+    for paged, flat in ((approximation, flat_approximation), (detail, flat_detail)):
+        assert_fp32_identical_1d(ttnn.to_torch(paged), ttnn.to_torch(flat), coefficient_length)
+
+    reconstructed = ttwt.idwt(approximation, detail, wavelet, length)
+    assert tuple(reconstructed.shape) == paged_shape(length, page_width)
+    assert_fp32_close_1d(reconstructed, signal)
+    flat_reconstructed = ttwt.idwt(flat_approximation, flat_detail, wavelet, length)
+    assert_fp32_identical_1d(
+        ttnn.to_torch(reconstructed), ttnn.to_torch(flat_reconstructed), length
+    )
+
+
+@pytest.mark.parametrize("boundary_mode", BOUNDARY_MODES)
+def test_paged_1d_boundary_modes(device: ttnn.MeshDevice, boundary_mode: str) -> None:
+    length = 5003
+    signal = torch.linspace(-1.25, 2.75, length, dtype=torch.float32) ** 2
+    approximation, detail = ttwt.dwt(
+        to_device_paged_1d(device, signal, 256),
+        "sym5",
+        boundary_mode=boundary_mode,
+        input_length=length,
+    )
+    approximation_ref, detail_ref = pywt.dwt(signal.numpy(), "sym5", mode=boundary_mode)
+    assert_fp32_close_1d(approximation, torch.from_numpy(approximation_ref), atol=2e-4)
+    assert_fp32_close_1d(detail, torch.from_numpy(detail_ref), atol=2e-4)
+    reconstructed = ttwt.idwt(approximation, detail, "sym5", length, boundary_mode=boundary_mode)
+    assert_fp32_close_1d(reconstructed, signal, atol=2e-4)
+
+
+def test_paged_1d_batched_and_default_input_length(device: ttnn.MeshDevice) -> None:
+    batch, length, page_width = 3, 3001, 128
+    values = torch.arange(batch * length, dtype=torch.float32).reshape(batch, 1, 1, length)
+    signal = torch.sin(values * 0.031) + values * 1e-4
+    approximation, detail = ttwt.dwt(
+        to_device_paged_1d(device, signal, page_width), "db4", input_length=length
+    )
+    coefficient_length = ttwt.dwt_coeff_len(length, "db4")
+    assert tuple(approximation.shape) == paged_shape(coefficient_length, page_width, batch)
+    reconstructed = ttwt.idwt(approximation, detail, "db4", length)
+    assert tuple(reconstructed.shape) == paged_shape(length, page_width, batch)
+    for batch_index in range(batch):
+        approximation_ref, detail_ref = pywt.dwt(
+            signal[batch_index, 0, 0].numpy(), "db4", mode="symmetric"
+        )
+        actual = ttnn.to_torch(approximation).reshape(batch, -1)[batch_index, :coefficient_length]
+        assert_fp32_close(actual, torch.from_numpy(approximation_ref))
+        actual = ttnn.to_torch(detail).reshape(batch, -1)[batch_index, :coefficient_length]
+        assert_fp32_close(actual, torch.from_numpy(detail_ref))
+    assert_fp32_close_1d(reconstructed, signal.reshape(batch, 1, length))
+
+    # Without input_length a paged tensor is a signal of all S * P values.
+    full = torch.cos(torch.arange(4 * page_width, dtype=torch.float32) * 0.05)
+    approximation, detail = ttwt.dwt(to_device_paged_1d(device, full, page_width), "db4")
+    approximation_ref, _ = pywt.dwt(full.numpy(), "db4", mode="symmetric")
+    assert_fp32_close_1d(approximation, torch.from_numpy(approximation_ref))
+
+
 @pytest.mark.parametrize("boundary_mode", BOUNDARY_MODES)
 def test_lwt_ilwt_1d_boundary_modes(device: ttnn.MeshDevice, boundary_mode: str) -> None:
     signal = torch.linspace(-1.25, 2.75, 33, dtype=torch.float32)
@@ -1097,10 +1194,20 @@ def test_wavelet_1d_validation_errors(device: ttnn.MeshDevice, expect_error) -> 
             ),
             "bior1.3",
         )
-    with expect_error(RuntimeError, "got rank 2"):
-        ttwt.dwt(to_device_1d(device, torch.zeros((2, 32), dtype=torch.float32)), "bior1.3")
-    with expect_error(RuntimeError, "requires H == 1"):
-        ttwt.dwt(to_device_1d(device, torch.zeros((2, 1, 2, 32), dtype=torch.float32)), "bior1.3")
+    with expect_error(RuntimeError, "positive multiple of 32"):
+        ttwt.dwt(to_device_1d(device, torch.zeros((2, 33), dtype=torch.float32)), "bior1.3")
+    with expect_error(RuntimeError, "positive multiple of 32"):
+        ttwt.dwt(to_device_1d(device, torch.zeros((2, 1, 2, 48), dtype=torch.float32)), "bior1.3")
+    with expect_error(RuntimeError, "got rank 3"):
+        ttwt.dwt(to_device_1d(device, torch.zeros((2, 2, 32), dtype=torch.float32)), "bior1.3")
+    with expect_error(RuntimeError, "last page"):
+        ttwt.dwt(
+            to_device_1d(device, torch.zeros((2, 64), dtype=torch.float32)),
+            "bior1.3",
+            input_length=64,
+        )
+    with expect_error(RuntimeError, "must equal the flat tensor length"):
+        ttwt.dwt(input_tensor, "bior1.3", input_length=19)
     with expect_error(RuntimeError, "C == 1"):
         ttwt.dwt(to_device_1d(device, torch.zeros((2, 2, 1, 33), dtype=torch.float32)), "db1")
     with expect_error(RuntimeError, "DRAM-interleaved outputs"):

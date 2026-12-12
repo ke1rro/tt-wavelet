@@ -21,7 +21,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor>
 dwt(const ttnn::Tensor &input, std::string_view wavelet,
     std::string_view boundary_mode = "symmetric",
     const std::optional<ttnn::MemoryConfig> &memory_config = std::nullopt,
-    const std::optional<std::tuple<ttnn::Tensor, ttnn::Tensor>> &output_tensors = std::nullopt);
+    const std::optional<std::tuple<ttnn::Tensor, ttnn::Tensor>> &output_tensors = std::nullopt,
+    std::optional<uint32_t> input_length = std::nullopt);
 
 ttnn::Tensor idwt(const ttnn::Tensor &approximation, const ttnn::Tensor &detail,
                   std::string_view wavelet, uint32_t original_length,

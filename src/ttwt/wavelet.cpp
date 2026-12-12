@@ -22,13 +22,14 @@ uint32_t dwt_coeff_len(const uint32_t input_length, const std::string_view wavel
 std::tuple<ttnn::Tensor, ttnn::Tensor>
 dwt(const ttnn::Tensor &input, const std::string_view wavelet, const std::string_view boundary_mode,
     const std::optional<ttnn::MemoryConfig> &memory_config,
-    const std::optional<std::tuple<ttnn::Tensor, ttnn::Tensor>> &output_tensors) {
+    const std::optional<std::tuple<ttnn::Tensor, ttnn::Tensor>> &output_tensors,
+    const std::optional<uint32_t> input_length) {
   const ttnn::MemoryConfig resolved_memory_config = memory_config.value_or(
       output_tensors.has_value() ? std::get<0>(*output_tensors).memory_config()
                                  : ttnn::MemoryConfig{});
   return prim::lwt(input, operations::wavelet::scheme_id_from_string(wavelet),
                    operations::wavelet::boundary_mode_from_string(boundary_mode),
-                   resolved_memory_config, output_tensors);
+                   resolved_memory_config, output_tensors, input_length);
 }
 
 ttnn::Tensor idwt(const ttnn::Tensor &approximation, const ttnn::Tensor &detail,
