@@ -44,31 +44,48 @@ using Mesh = tt::tt_metal::distributed::MeshDevice;
 using Tensor = ttnn::Tensor;
 void emit(const Json &value) { std::cout << "TTWT_BENCH " << value.dump() << std::endl; }
 
+// 1D page width: 1D signals and coefficients upload as zero-padded paged [ceil(W/P), P] row-major
+// tensors whose P-value pages are interleaved across the DRAM banks (ttwt's fast 1D layout; the
+// outputs come back paged the same way). TTWT_BENCH_PAGE_WIDTH overrides P; 0 selects the legacy
+// flat [W] layout, a single DRAM page.
+uint32_t one_d_page_width() {
+  const char *value = std::getenv("TTWT_BENCH_PAGE_WIDTH");
+  if (value == nullptr || *value == '\0') {
+    return 256;
+  }
+  const unsigned long width = std::stoul(value);
+  if (width != 0 && (width % 32 != 0 || width > 8192)) {
+    throw std::invalid_argument("TTWT_BENCH_PAGE_WIDTH must be 0 or a multiple of 32 up to 8192");
+  }
+  return static_cast<uint32_t>(width);
+}
+
+std::string one_d_layout(uint32_t page_width, bool output) {
+  if (page_width == 0) {
+    return output ? "stick32_dram_interleaved" : "row_major_dram_interleaved";
+  }
+  return "row_major_paged" + std::to_string(page_width) + "_dram_interleaved";
+}
+
 Tensor upload(const std::vector<float> &values, uint32_t h, uint32_t w, bool one_d, Mesh *mesh,
-              bool stick = false) {
-  // stick: upload 1D data as zero-padded [S, 32] sticks (one 128 B page each) instead of a
-  // single-page [W]. Inverse coefficients only: the forward API accepts [W] / [B,1,1,W] signals.
-  if (one_d && stick) {
-    const uint32_t sticks = (w + 31) / 32;
+              uint32_t page_width) {
+  const auto layout = [&](tt::tt_metal::Layout page_layout) {
+    return tt::tt_metal::TensorLayout(
+        tt::tt_metal::DataType::FLOAT32, tt::tt_metal::PageConfig(page_layout),
+        tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
+                                   tt::tt_metal::BufferType::DRAM));
+  };
+  if (one_d && page_width != 0) {
+    const uint32_t pages = (w + page_width - 1) / page_width;
     std::vector<float> padded(values);
-    padded.resize(static_cast<size_t>(sticks) * 32, 0.0F);
-    const tt::tt_metal::TensorSpec spec(
-        tt::tt_metal::Shape({sticks, 32}),
-        tt::tt_metal::TensorLayout(
-            tt::tt_metal::DataType::FLOAT32,
-            tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
-            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
-                                       tt::tt_metal::BufferType::DRAM)));
+    padded.resize(static_cast<size_t>(pages) * page_width, 0.0F);
+    const tt::tt_metal::TensorSpec spec(tt::tt_metal::Shape({pages, page_width}),
+                                        layout(tt::tt_metal::Layout::ROW_MAJOR));
     return Tensor::from_vector(padded, spec, mesh);
   }
   const tt::tt_metal::Shape shape = one_d ? tt::tt_metal::Shape({w}) : tt::tt_metal::Shape({h, w});
   const tt::tt_metal::TensorSpec spec(
-      shape, tt::tt_metal::TensorLayout(
-                 tt::tt_metal::DataType::FLOAT32,
-                 tt::tt_metal::PageConfig(one_d ? tt::tt_metal::Layout::ROW_MAJOR
-                                                : tt::tt_metal::Layout::TILE),
-                 tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
-                                            tt::tt_metal::BufferType::DRAM)));
+      shape, layout(one_d ? tt::tt_metal::Layout::ROW_MAJOR : tt::tt_metal::Layout::TILE));
   return Tensor::from_vector(values, spec, mesh);
 }
 
@@ -128,7 +145,9 @@ int main(int argc, char **argv) {
                      "--batch N (wall mode): after each single-invocation sample, time N "
                      "back-to-back invocations closed by one Finish (pipelined_ns = total/N).\n"
                      "--verify-dir DIR: after timing, poison outputs with NaN, run one more "
-                     "invocation (or trace replay) and write the outputs to DIR/CASE_ID.bin.\n";
+                     "invocation (or trace replay) and write the outputs to DIR/CASE_ID.bin.\n"
+                     "TTWT_BENCH_PAGE_WIDTH=P: 1D tensors are paged [ceil(W/P), P] with P a "
+                     "multiple of 32 up to 8192 (default 256); 0 selects the flat [W] layout.\n";
         return 0;
       }
       if (arg == "--dry-run" || arg == "--probe-device") {
@@ -278,14 +297,15 @@ int main(int argc, char **argv) {
         mesh->enable_program_cache();
         ttwt::detail::execution_observation = {};
         std::vector<Tensor> inputs, outputs;
+        const uint32_t page_width = one_d ? one_d_page_width() : 0;
         if (forward) {
-          inputs.push_back(upload(payload, size, size, one_d, mesh.get()));
+          inputs.push_back(upload(payload, size, size, one_d, mesh.get(), page_width));
         } else {
           for (int b = 0; b < (one_d ? 2 : 4); ++b) {
             const auto begin = payload.begin() + static_cast<ptrdiff_t>(b * band_elements);
             inputs.push_back(
                 upload(std::vector<float>(begin, begin + static_cast<ptrdiff_t>(band_elements)),
-                       coeff, coeff, one_d, mesh.get(), std::getenv("TTWT_BENCH_STICK_INPUT") != nullptr));
+                       coeff, coeff, one_d, mesh.get(), page_width));
           }
         }
         // Upload, layout conversion and output allocation stay outside all timings.
@@ -294,7 +314,9 @@ int main(int argc, char **argv) {
             const auto preallocated = outputs.empty()
                                           ? std::nullopt
                                           : std::optional(std::make_tuple(outputs[0], outputs[1]));
-            auto [a, d] = ttwt::dwt(inputs[0], wavelet, boundary_mode, std::nullopt, preallocated);
+            // A paged signal's last page is zero padded: pass the true length.
+            auto [a, d] = ttwt::dwt(inputs[0], wavelet, boundary_mode, std::nullopt, preallocated,
+                                    page_width != 0 ? std::optional<uint32_t>(size) : std::nullopt);
             outputs = {a, d};
           } else if (one_d) {
             const auto out = outputs.empty() ? std::nullopt : std::optional(outputs[0]);
@@ -351,7 +373,8 @@ int main(int argc, char **argv) {
                                        std::chrono::steady_clock::now() - calibration_start)
                                        .count();
           constexpr double kBatchTargetNs = 50e6;
-          batch_size = std::clamp(static_cast<int>(std::ceil(kBatchTargetNs / single_ns)), 2, batch);
+          batch_size =
+              std::clamp(static_cast<int>(std::ceil(kBatchTargetNs / single_ns)), 2, batch);
         }
         std::set<tt::tt_metal::experimental::ProgramExecutionUID> profiled_executions;
         if (timing == "device_profile") {
@@ -386,9 +409,10 @@ int main(int argc, char **argv) {
                          {"physical_height", physical.height()},
                          {"physical_width", physical.width()},
                          {"input_memory_layout",
-                          one_d ? "row_major_dram_interleaved" : "tile32_dram_interleaved"},
+                          one_d ? one_d_layout(page_width, false) : "tile32_dram_interleaved"},
                          {"output_memory_layout",
-                          one_d ? "stick32_dram_interleaved" : "tile32_dram_interleaved"},
+                          one_d ? one_d_layout(page_width, true) : "tile32_dram_interleaved"},
+                         {"page_width", page_width},
                          {"cache_entries", entries},
                          {"cache_reused", entries == mesh->num_program_cache_entries()}};
           if (entries != mesh->num_program_cache_entries()) {
