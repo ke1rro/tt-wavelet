@@ -58,7 +58,20 @@ constexpr const char *kLwtComputeKernelPath = "compute/lwt_compute.cpp";
 
 constexpr size_t kTensixRuntimeArgWordLimit = 4096;
 constexpr size_t kTensixReservedRuntimeArgWords = 2;
-constexpr uint32_t kIlwtInterleaveBatchSticks = 96;
+// Inverse interleave staging: TRISC2 fills slots of this many sticks, the writer drains them.
+constexpr uint32_t kIlwtSlotSticks = 24;
+constexpr uint32_t kIlwtSlots = 4;
+constexpr uint32_t kIlwtJobBytes = 32;
+// Share of each chunk's output sticks that TRISC2 interleaves, in 1/256 (the writer does the rest).
+#ifndef TTWT_ILWT_TRISC2_SHARE
+#define TTWT_ILWT_TRISC2_SHARE 160
+#endif
+constexpr uint32_t kIlwtTrisc2Share = TTWT_ILWT_TRISC2_SHARE;
+// Share of each forward chunk's bulk input range that the writer deinterleaves, in 1/256.
+#ifndef TTWT_LWT_WRITER_SHARE
+#define TTWT_LWT_WRITER_SHARE 128
+#endif
+constexpr uint32_t kLwtWriterShare = TTWT_LWT_WRITER_SHARE;
 
 // A 1D device tensor is flat ([W] or [B,1,1,W]: one page per batch item, held by a single DRAM
 // bank) or paged ([S,P] or [B,1,S,P]: P values per page, P a multiple of 32, pages interleaved
@@ -230,6 +243,9 @@ constexpr uint32_t kReaderConfigCb = tt::CBIndex::c_6;
 constexpr uint32_t kWriterConfigCb = tt::CBIndex::c_7;
 constexpr uint32_t kInputCacheCb = tt::CBIndex::c_8;
 constexpr uint32_t kInterleaveCb = tt::CBIndex::c_9;
+constexpr uint32_t kJobCb = tt::CBIndex::c_10;
+constexpr uint32_t kOwnInterleaveCb = tt::CBIndex::c_11;
+constexpr uint32_t kPartCb = tt::CBIndex::c_12;
 constexpr uint32_t kStagingBytes = 4U * 1024U + 256U; // 4 KiB DMA piece + 256 B reader slack
 constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 
@@ -304,9 +320,17 @@ struct ProgramInputs {
                       device_protocol::kLwtChunkConfigPageBytes);
   add_circular_buffer(descriptor, cores, kInputCacheCb, device_protocol::kLwtCacheStickCount,
                       device_protocol::kStickBytes);
-  const uint32_t interleave_sticks = io.inverse ? kIlwtInterleaveBatchSticks : 1U;
-  add_circular_buffer(descriptor, cores, kInterleaveCb, interleave_sticks,
-                      device_protocol::kStickBytes);
+  if (io.inverse) {
+    add_circular_buffer(descriptor, cores, kInterleaveCb, kIlwtSlots,
+                        kIlwtSlotSticks * device_protocol::kStickBytes);
+    add_circular_buffer(descriptor, cores, kJobCb, sets, kIlwtJobBytes);
+    add_circular_buffer(descriptor, cores, kOwnInterleaveCb, 1,
+                        2U * kIlwtSlotSticks * device_protocol::kStickBytes);
+  } else {
+    // The writer's own input staging and its per-chunk token to the reader.
+    add_circular_buffer(descriptor, cores, kOwnInterleaveCb, 1, 2U * kStagingBytes);
+    add_circular_buffer(descriptor, cores, kPartCb, sets, l1_alignment_bytes);
+  }
 
   std::vector<uint32_t> reader_compile_args = {
       kReaderConfigCb,  kInputCacheCb,
@@ -314,19 +338,32 @@ struct ProgramInputs {
       kFramesCb,        kStagingCb,
       kStagingBytes,    static_cast<uint32_t>(io.inverse),
       io.boundary_mode, io.input0->page_size(),
+      kPartCb,          kLwtWriterShare,
   };
   tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(reader_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.input0).append_to(reader_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.input1).append_to(reader_compile_args);
 
   std::vector<uint32_t> writer_compile_args = {
-      kWriterConfigCb,   kDoneCb,
-      kFreeCb,           kFramesCb,
-      kInterleaveCb,     io.output0->page_size(),
-      interleave_sticks, static_cast<uint32_t>(io.inverse),
+      kWriterConfigCb,
+      kDoneCb,
+      kFreeCb,
+      kFramesCb,
+      kInterleaveCb,
+      io.output0->page_size(),
+      kIlwtSlotSticks,
+      static_cast<uint32_t>(io.inverse),
+      kJobCb,
+      kOwnInterleaveCb,
+      kIlwtTrisc2Share,
+      kPartCb,
+      kLwtWriterShare,
+      kStagingBytes,
+      io.input0->page_size(),
   };
   tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(writer_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.output0).append_to(writer_compile_args);
+  tt::tt_metal::TensorAccessorArgs(*io.input0).append_to(writer_compile_args);
 
   std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
       NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
@@ -355,12 +392,14 @@ struct ProgramInputs {
       ttwt::detail::runtime_resources::kernel_path(kLwtComputeKernelPath);
   compute_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
   compute_descriptor.core_ranges = cores;
-  compute_descriptor.compile_time_args = {kFramesCb, kReadyCb, kRouteCb, kDoneCb};
+  compute_descriptor.compile_time_args = {kFramesCb, kReadyCb,      kRouteCb,       kDoneCb,
+                                          kJobCb,    kInterleaveCb, kIlwtSlotSticks};
   if (io.inverse) {
     compute_descriptor.defines = {
         {"ILWT_SCHEME_HEADER", ttwt::detail::runtime_resources::scheme_header(io.scheme_header)},
         {"ILWT_SCHEME_TYPE", io.scheme_type},
         {"ILWT_INLINE_INVERSE_SCALE", "1"},
+        {"LWT_T2_INTERLEAVE", "1"},
     };
   } else {
     compute_descriptor.defines = {
@@ -421,6 +460,9 @@ struct ProgramInputs {
     writer_args.push_back(io.left_pad);
     writer_args.push_back(sets);
     writer_args.push_back(set_bytes);
+    writer_args.push_back(const_cast<tt::tt_metal::Buffer *>(io.input0));
+    writer_args.push_back(io.inverse ? 0U : io.input1_or_length);
+    writer_args.push_back(input_pages_per_sample);
     writer_descriptor.emplace_runtime_args(core_work.core, writer_args);
   }
 

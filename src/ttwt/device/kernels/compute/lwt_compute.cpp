@@ -31,6 +31,7 @@
 #include "../../protocol/lwt_config.hpp"
 #include "../../../planner/static_scheme.hpp"
 #include "../sfpi/horizontal_stencil_sfpi.h"
+#include "../primitives/interleave.hpp"
 #include WAVELET_1D_ACTIVE_SCHEME_HEADER
 // clang-format on
 
@@ -602,6 +603,85 @@ inline void run_static_steps(const uint32_t cb_frames, const FrameTokens &tokens
 #define LWT_PHASE1_STRIDE 1
 #endif
 
+#if defined(LWT_T2_INTERLEAVE) && defined(TRISC_PACK)
+// 1D inverse: TRISC2, which drives the packer and mostly waits on it, interleaves the first part of
+// each chunk's output sticks from the reconstructed even/odd frames (the writer does the rest). It
+// reaches L1 through another port than the reader and writer. Per chunk, the writer posts a job on
+// the job CB, and TRISC2 fills the slots of the slot CB, which the writer drains to DRAM. TRISC2
+// drives both CBs by hand: only its write-side CB state is initialized, and the compute CB API
+// keeps waits on UNPACK.
+constexpr uint32_t kT2JobCb = get_compile_time_arg_val(4);
+constexpr uint32_t kT2SlotCb = get_compile_time_arg_val(5);
+constexpr uint32_t kT2SlotSticks = get_compile_time_arg_val(6);
+
+inline uint32_t g_t2_jobs_taken = 0;
+inline uint32_t g_t2_slots_pushed = 0;
+
+ALWI uint32_t cb_base_bytes(const uint32_t cb) {
+  const auto &cb_interface = get_local_cb_interface(cb);
+  return (cb_interface.fifo_limit - cb_interface.fifo_size) << cb_addr_shift;
+}
+
+ALWI uint32_t cb_page_bytes(const uint32_t cb) {
+  return get_local_cb_interface(cb).fifo_page_size << cb_addr_shift;
+}
+
+ALWI uint16_t stream_count(volatile uint32_t *reg) {
+  return static_cast<uint16_t>(reg_read(reinterpret_cast<uint32_t>(reg)));
+}
+
+ALWI void t2_fence() { asm volatile("fence" ::: "memory"); }
+
+inline void t2_interleave_chunk(const FrameTokens &tokens) {
+  namespace il = interleave;
+  // The done token's counter is written by a Tensix STOREREG behind a PACK stall, so once it
+  // matches this thread's count, the chunk's frames are in L1.
+  const uint16_t done =
+      static_cast<uint16_t>(get_local_cb_interface(tokens.cb_done).tiles_received);
+  while (stream_count(get_cb_tiles_received_ptr(tokens.cb_done)) != done) {
+  }
+  while (stream_count(get_cb_tiles_received_ptr(kT2JobCb)) ==
+         static_cast<uint16_t>(g_t2_jobs_taken)) {
+  }
+  // Drop stale L0 lines: the job and the frames were written by other clients.
+  t2_fence();
+  const uint32_t job_pages = get_local_cb_interface(kT2JobCb).fifo_num_pages;
+  const auto *job = reinterpret_cast<const volatile uint32_t *>(
+      cb_base_bytes(kT2JobCb) + (g_t2_jobs_taken % job_pages) * cb_page_bytes(kT2JobCb));
+  const auto *even = reinterpret_cast<const uint32_t *>(job[il::kJobEvenAddr]);
+  const auto *odd = reinterpret_cast<const uint32_t *>(job[il::kJobOddAddr]);
+  const uint32_t left_pad = job[il::kJobLeftPad];
+  const uint32_t output_begin = job[il::kJobOutputBegin];
+  const uint32_t output_end = output_begin + job[il::kJobOutputLength];
+  const uint32_t stick_count = job[il::kJobTrisc2Sticks];
+  t2_fence(); // the job loads complete before the writer may reuse the page
+  ++g_t2_jobs_taken;
+  get_cb_tiles_acked_ptr(kT2JobCb)[0] += 1;
+
+  const uint32_t slot_base = cb_base_bytes(kT2SlotCb);
+  const uint32_t slot_bytes = cb_page_bytes(kT2SlotCb);
+  const uint32_t slots = get_local_cb_interface(kT2SlotCb).fifo_num_pages;
+  const uint32_t first_stick = output_begin / il::kStickWidth;
+  for (uint32_t batch_begin = 0; batch_begin < stick_count; batch_begin += kT2SlotSticks) {
+    const uint32_t batch_count =
+        stick_count - batch_begin < kT2SlotSticks ? stick_count - batch_begin : kT2SlotSticks;
+    while (static_cast<uint16_t>(static_cast<uint16_t>(g_t2_slots_pushed) -
+                                 stream_count(get_cb_tiles_acked_ptr(kT2SlotCb))) >= slots) {
+    }
+    const uint32_t staging = slot_base + (g_t2_slots_pushed % slots) * slot_bytes;
+    il::fill_sticks(staging, even, odd, left_pad, first_stick + batch_begin, batch_count,
+                    output_end);
+    // Publish the slot only once its stores were processed: drain the store queue, read the last
+    // word back through the same L1 port, and wait for it before the counter store.
+    t2_fence();
+    (void)*reinterpret_cast<volatile uint32_t *>(staging + batch_count * il::kStickBytes - 4U);
+    t2_fence();
+    ++g_t2_slots_pushed;
+    get_cb_tiles_received_ptr(kT2SlotCb)[0] += 1;
+  }
+}
+#endif
+
 // Runtime args: [0] phase-0 chunks, [1] frame sets, [2] pages per set, [3] phase-1 chunks (2D).
 // Both phases form one chunk sequence: frame-set rotation and reader/writer tokens continue.
 template <typename Scheme> void lwt_compute() {
@@ -637,6 +717,9 @@ template <typename Scheme> void lwt_compute() {
       run_static_steps<Scheme, kInlineTerminalScale, kInlineInverseScale, kInlineInverseScale,
                        kInlineInverseScale, inverse_even_scale, inverse_odd_scale, 0, 0,
                        LWT_PHASE0_STRIDE>(cb_frames, tokens, block_count0);
+#if defined(LWT_T2_INTERLEAVE) && defined(TRISC_PACK)
+      t2_interleave_chunk(tokens);
+#endif
     } else {
 #if LWT_PHASES > 1
       g_args_offset = phase1_offset;
