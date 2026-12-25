@@ -6,6 +6,8 @@
 
 #include <bit>
 #include <cstdint>
+#include <filesystem>
+#include <limits>
 #include <vector>
 
 #include <tt-metalium/buffer_types.hpp>
@@ -83,25 +85,34 @@ TEST_F(WaveletSfpuTest, HorizontalStencilRotateGoldenVector) {
       tt::tt_metal::CircularBufferConfig(tile_bytes, {{output_cb, tt::DataFormat::Float32}})
           .set_page_size(output_cb, tile_bytes));
 
+  const auto tests = std::filesystem::absolute(__FILE__).parent_path();
+  const auto root = tests.parent_path().parent_path();
+  const auto dataflow = root / "third_party/tt-metal/tests/tt_metal/tt_metal/test_kernels/dataflow";
   std::vector<uint32_t> reader_compile_args;
   tt::tt_metal::TensorAccessorArgs(input_buffer).append_to(reader_compile_args);
   const auto reader = tt::tt_metal::CreateKernel(
-      program, "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_8bank.cpp", core,
+      program, (dataflow / "reader_unary_8bank.cpp").string(), core,
       tt::tt_metal::DataMovementConfig{.processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
                                        .noc = tt::tt_metal::NOC::RISCV_1_default,
                                        .compile_args = reader_compile_args});
   std::vector<uint32_t> writer_compile_args = {static_cast<uint32_t>(output_cb)};
   tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_args);
   const auto writer = tt::tt_metal::CreateKernel(
-      program, "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank.cpp", core,
+      program, (dataflow / "writer_unary_8bank.cpp").string(), core,
       tt::tt_metal::DataMovementConfig{.processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
                                        .noc = tt::tt_metal::NOC::RISCV_0_default,
                                        .compile_args = writer_compile_args});
-  tt::tt_metal::CreateKernel(program, "tests/cpp/kernels/wavelet_horizontal_rotate.cpp", core,
-                             tt::tt_metal::ComputeConfig{.fp32_dest_acc_en = true});
+  tt::tt_metal::CreateKernel(program, (tests / "kernels/wavelet_horizontal_rotate.cpp").string(),
+                             core,
+                             tt::tt_metal::ComputeConfig{.fp32_dest_acc_en = true,
+                                                         .compiler_include_paths = {root / "src"}});
 
-  tt::tt_metal::SetRuntimeArgs(program, reader, core, {input_buffer->address(), 0, 0, 2});
-  tt::tt_metal::SetRuntimeArgs(program, writer, core, {output_buffer->address(), 0, 1});
+  ASSERT_LE(input_buffer->address(), std::numeric_limits<uint32_t>::max());
+  ASSERT_LE(output_buffer->address(), std::numeric_limits<uint32_t>::max());
+  tt::tt_metal::SetRuntimeArgs(program, reader, core,
+                               {static_cast<uint32_t>(input_buffer->address()), 0, 0, 2});
+  tt::tt_metal::SetRuntimeArgs(program, writer, core,
+                               {static_cast<uint32_t>(output_buffer->address()), 0, 1});
 
   tt::tt_metal::distributed::MeshWorkload workload;
   const auto zero = tt::tt_metal::distributed::MeshCoordinate(0, 0);

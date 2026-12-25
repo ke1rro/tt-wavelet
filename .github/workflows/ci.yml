@@ -40,7 +40,11 @@ jobs:
           black --check .
           mdformat --check --wrap 100 README.md
       - name: Configure CMake and build the wheel
-        run: python -m build --wheel -Ccmake.define.TT_WAVELET_TT_METAL_MODE=SUBMODULE -Cbuild-dir=build
+        run: python -m build --wheel -Ccmake.define.TT_WAVELET_TT_METAL_MODE=SUBMODULE -Ccmake.define.TT_WAVELET_BUILD_PLANNER_TESTS=ON -Cbuild-dir=build
+      - name: Test host planners
+        run: |
+          cmake --build build --target ttwt_planner_tests
+          ctest --test-dir build -R ^ttwt_planner$ --output-on-failure
       - name: Retag the Linux wheel for PyPI
         run: |
           shopt -s nullglob
