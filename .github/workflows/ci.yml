@@ -32,7 +32,7 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main' | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-20 g++-12 ninja-build pkg-config libhwloc-dev libnuma-dev libcapstone-dev
-          python -m pip install build wheel cmake==4.2.3 pytest packaging clang-format==19.1.4 cmakelang==0.6.13 black==26.3.1 mdformat==0.7.22
+          python -m pip install build wheel cmake==4.2.3 pytest packaging clang-format==19.1.4 cmakelang==0.6.13 black==26.3.1 mdformat==0.7.22 mdformat-gfm==1.0.0
       - name: Check owned source formatting
         run: |
           git ls-files -z -- 'bindings/*.cpp' 'src/ttwt/*.cpp' 'src/ttwt/*.hpp' 'src/ttwt/*.h' 'tests/cpp/*.cpp' 'tests/cpp/*.hpp' 'tests/cpp/*.h' | xargs -0 clang-format --dry-run --Werror
