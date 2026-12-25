@@ -1,5 +1,4 @@
-# Runtime JIT closure verified by source traversal and Phase 4A dependency manifests. Paths are
-# relative to src/ttwt; these are runtime resources, not a C++ SDK.
+# JIT sources and headers relative to src/ttwt. Generated scheme headers are appended below.
 set(TT_WAVELET_RUNTIME_FILES
     common/boundary.hpp
     common/signal_extension.hpp

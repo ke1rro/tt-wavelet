@@ -51,3 +51,10 @@ add_dependencies(hal_2xx qa_hal)
 if(TT_WAVELET_BUILD_PYTHON)
   include(${CMAKE_CURRENT_LIST_DIR}/TTNNPython.cmake)
 endif()
+# UMD inherits CMAKE_PROJECT_VERSION from the top-level build. Match the SONAME of the standalone
+# Metalium build distributed in the pinned TTNN wheel.
+get_directory_property(_metal_version DIRECTORY "${TT_WAVELET_METAL_SOURCE_DIR}" DEFINITION
+                                                PROJECT_VERSION)
+get_directory_property(_metal_major DIRECTORY "${TT_WAVELET_METAL_SOURCE_DIR}" DEFINITION
+                                              PROJECT_VERSION_MAJOR)
+set_target_properties(tt-umd PROPERTIES VERSION "${_metal_version}" SOVERSION "${_metal_major}")

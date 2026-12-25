@@ -58,6 +58,8 @@ target_compile_options(tt_wavelet_native PRIVATE "$<$<CXX_COMPILER_ID:Clang>:-Wn
 
 if(TT_WAVELET_RELOCATABLE_RESOURCES)
   target_compile_options(
-    tt_wavelet_native PRIVATE "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=ttwt"
-                              "-ffile-prefix-map=${TT_WAVELET_GENERATED_INCLUDE_ROOT}=generated")
+    tt_wavelet_native
+    PRIVATE "-ffile-prefix-map=${PROJECT_SOURCE_DIR}/third_party=third_party"
+            "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=ttwt"
+            "-ffile-prefix-map=${TT_WAVELET_GENERATED_INCLUDE_ROOT}=generated")
 endif()
