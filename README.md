@@ -321,7 +321,7 @@ Green < 1e−6 · Yellow 1e−6 to < 1e−5 · Red ≥ 1e−5
 
 ### Performance
 
-Each panel shows all 90 sizes for a wavelet where the P150 was fastest most often. Timings exclude
+Each panel shows all 90 sizes. Timings exclude
 compilation, transfers and input preparation.
 
 <table>
