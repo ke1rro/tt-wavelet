@@ -21,7 +21,6 @@ constexpr uint32_t kJobLeftPad = 2;
 constexpr uint32_t kJobOutputBegin = 3;
 constexpr uint32_t kJobOutputLength = 4;
 constexpr uint32_t kJobTrisc2Sticks = 5;
-constexpr uint32_t kJobWords = 6;
 
 // TRISC2 interleaves the first Trisc2Share / 256 of each chunk's sticks, the writer the rest.
 [[nodiscard]] inline uint32_t trisc2_sticks(const uint32_t stick_count,

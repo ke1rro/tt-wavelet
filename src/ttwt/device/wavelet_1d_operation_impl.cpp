@@ -62,15 +62,9 @@ constexpr uint32_t kIlwtSlotSticks = 24;
 constexpr uint32_t kIlwtSlots = 4;
 constexpr uint32_t kIlwtJobBytes = 32;
 // Share of each chunk's output sticks that TRISC2 interleaves, in 1/256 (the writer does the rest).
-#ifndef TTWT_ILWT_TRISC2_SHARE
-#define TTWT_ILWT_TRISC2_SHARE 160
-#endif
-constexpr uint32_t kIlwtTrisc2Share = TTWT_ILWT_TRISC2_SHARE;
+constexpr uint32_t kIlwtTrisc2Share = 160;
 // Share of each forward chunk's bulk input range that the writer deinterleaves, in 1/256.
-#ifndef TTWT_LWT_WRITER_SHARE
-#define TTWT_LWT_WRITER_SHARE 128
-#endif
-constexpr uint32_t kLwtWriterShare = TTWT_LWT_WRITER_SHARE;
+constexpr uint32_t kLwtWriterShare = 128;
 
 // A 1D device tensor is flat ([W] or [B,1,1,W]: one page per batch item, held by a single DRAM
 // bank) or paged ([S,P] or [B,1,S,P]: P values per page, P a multiple of 32, pages interleaved
@@ -268,18 +262,12 @@ constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 
 // Frame sets in flight: with three, the reader fills one chunk while compute and the writer work on
 // the two before it.
-#ifndef TTWT_1D_FRAME_SETS
-#define TTWT_1D_FRAME_SETS 3
-#endif
-[[nodiscard]] uint32_t frame_sets() { return TTWT_1D_FRAME_SETS; }
+constexpr uint32_t kFrameSets = 3;
 
 // Chunks per core: enough to overlap the pipeline stages, but each chunk must be long enough to
 // amortize its fixed per-route and per-chunk costs. The inverse also caps chunk length.
-[[nodiscard]] uint32_t chunks_per_core(const uint32_t sets, const bool inverse,
-                                       const size_t samples_per_core, const size_t routes) {
-  if (sets < 2) {
-    return 1;
-  }
+[[nodiscard]] uint32_t chunks_per_core(const bool inverse, const size_t samples_per_core,
+                                       const size_t routes) {
   constexpr uint32_t kMinChunks = 8;
   constexpr size_t kInverseChunkSamples = 8192;
   const uint32_t policy = inverse
@@ -320,7 +308,7 @@ struct ProgramInputs {
     const uint32_t chunks_per_sample, const uint32_t input_pages_per_sample,
     const uint32_t output_pages_per_sample, const uint32_t l1_alignment_bytes) {
   tt::tt_metal::ProgramDescriptor descriptor;
-  const uint32_t sets = frame_sets();
+  const uint32_t sets = kFrameSets;
   const uint32_t set_pages = plan.total_datums / frame_protocol::kPageElements;
   const uint32_t set_bytes = plan.total_datums * static_cast<uint32_t>(sizeof(float));
   add_circular_buffer(descriptor, cores, kFramesCb, sets * set_pages,
@@ -514,12 +502,11 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{input_shape.batch_count})));
   constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
-  const FramePlan plan = make_forward_frame_plan(
+  FramePlan plan = make_forward_frame_plan(
       full_plan, Scheme::delay_even, Scheme::delay_odd,
-      sample_cores * chunks_per_core(frame_sets(), false,
-                                     tt::div_up(size_t{input_shape.length}, sample_cores),
+      sample_cores * chunks_per_core(false, tt::div_up(size_t{input_shape.length}, sample_cores),
                                      expected_route_count),
-      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
+      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / kFrameSets);
   TT_FATAL(plan.routes.size() == expected_route_count,
            "DWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
            expected_route_count);
@@ -532,8 +519,8 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
       mesh_device, std::min(worker_cores, total_work_items),
       "LWT active core count exceeds the worker grid");
   auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes, plan.chunk_words,
-      workload, "Wavelet metadata payload");
+      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes,
+      std::move(plan.chunk_words), workload, "Wavelet metadata payload");
   const std::vector<CoreChunkWork> work =
       wavelet_program_utils::partition_chunk_work(cores, total_work_items, "LWT");
   log_debug(tt::LogOp,
@@ -592,13 +579,13 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{coefficient_shape.batch_count})));
   constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
-  const FramePlan plan = make_inverse_frame_plan(
+  FramePlan plan = make_inverse_frame_plan(
       full_plan, Scheme::delay_even, Scheme::delay_odd,
       sample_cores *
-          chunks_per_core(frame_sets(), true,
+          chunks_per_core(true,
                           tt::div_up(size_t{operation_attributes.original_length}, sample_cores),
                           expected_route_count),
-      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
+      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / kFrameSets);
   TT_FATAL(plan.routes.size() == expected_route_count,
            "IDWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
            expected_route_count);
@@ -612,8 +599,8 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
       mesh_device, std::min(worker_cores, total_work_items),
       "ILWT active core count exceeds the worker grid");
   auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes, plan.chunk_words,
-      workload, "Wavelet metadata payload");
+      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes,
+      std::move(plan.chunk_words), workload, "Wavelet metadata payload");
   const std::vector<CoreChunkWork> work =
       wavelet_program_utils::partition_chunk_work(cores, total_work_items, "ILWT");
   log_debug(tt::LogOp,

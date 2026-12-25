@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "tt-logger/tt-logger.hpp"
+#include <tt_stl/assert.hpp>
 #include "tt-metalium/buffer.hpp"
 #include "tt-metalium/circular_buffer_constants.h"
 #include "tt-metalium/core_coord.hpp"
@@ -26,7 +26,6 @@
 #include "tt-metalium/tensor_accessor_args.hpp"
 #include "tt-metalium/tile.hpp"
 #include "tt-metalium/workload_descriptor.hpp"
-#include "ttwt/common/tiling_2d.hpp"
 #include "ttwt/common/wavelet_host.hpp"
 #include "ttwt/device/wavelet_program_utils.hpp"
 #include "ttwt/device/wavelet_tensor_validation.hpp"
@@ -49,6 +48,8 @@ using wavelet_tensor_validation::validate_output_memory_config;
 namespace {
 
 constexpr tt::DataFormat kDataFormat = tt::DataFormat::Float32;
+constexpr size_t kTileHeight2D = 32;
+constexpr size_t kTileWidth2D = 32;
 constexpr uint32_t kTileBytes = kTileHeight2D * kTileWidth2D * sizeof(float);
 constexpr size_t kTensixRuntimeArgWordLimit = 4096;
 constexpr size_t kTensixReservedRuntimeArgWords = 2;
@@ -79,20 +80,6 @@ struct Logical2DShape {
       .width = checked_u32(shape[3], tensor_name),
       .rank_four = true,
   };
-}
-
-[[nodiscard]] uint32_t tile_pages_per_batch_item(const ttnn::Tensor &tensor,
-                                                 const uint32_t batch_count,
-                                                 const char *tensor_name) {
-  TT_FATAL(batch_count > 0, "{} batch count must be positive", tensor_name);
-  const uint64_t physical_elements = tensor.physical_volume();
-  TT_FATAL(physical_elements % batch_count == 0,
-           "{} physical volume is not divisible by its batch count", tensor_name);
-  const uint64_t elements_per_batch = physical_elements / batch_count;
-  TT_FATAL(elements_per_batch % (kTileHeight2D * kTileWidth2D) == 0,
-           "{} physical batch stride is not tile aligned", tensor_name);
-  return checked_u32(elements_per_batch / (kTileHeight2D * kTileWidth2D),
-                     "2D wavelet tiles per batch item");
 }
 
 void add_cb(tt::tt_metal::ProgramDescriptor &descriptor, const tt::tt_metal::CoreRangeSet &cores,

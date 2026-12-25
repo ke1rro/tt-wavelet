@@ -93,8 +93,8 @@ Compute one level of the FP32 separable 2D discrete wavelet transform.
 
 ``input`` must be a standard 32x32 tile-layout INTERLEAVED FLOAT32 tensor with
 shape ``[H,W]`` or ``[B,1,H,W]`` in DRAM or L1 on one physical device. Outputs
-remain INTERLEAVED DRAM tensors and preserve the optional batch dimensions. The operation preserves
-the standalone vertical-first execution order and returns ``(LL, LH, HL, HH)``.
+remain INTERLEAVED DRAM tensors and preserve the optional batch dimensions. The operation
+returns ``(LL, LH, HL, HH)``.
 ``LH``/``cV`` is vertical detail and horizontal approximation;
 ``HL``/``cH`` is vertical approximation and horizontal detail.
 ``periodic`` means plain periodic wrapping, not ``periodization``.
