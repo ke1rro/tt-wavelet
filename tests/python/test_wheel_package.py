@@ -31,7 +31,7 @@ def test_wheel_metadata_and_runtime_closure(wheel):
     assert len(metadata_paths) == 1
     metadata = Parser().parsestr(wheel.read(metadata_paths[0]).decode())
     assert metadata["Name"] == "tt-wavelet"
-    assert metadata["Version"] == "0.2.0"
+    assert metadata["Version"] == "1.0.0"
     assert SpecifierSet(metadata["Requires-Python"]) == SpecifierSet(">=3.10,<3.11")
     assert [Requirement(r) for r in metadata.get_all("Requires-Dist", [])] == [
         Requirement("ttnn==0.79.0")
@@ -40,7 +40,7 @@ def test_wheel_metadata_and_runtime_closure(wheel):
     assert len(extensions) == 1
     root = "ttwt/resources/ttwt/"
     resources = {n for n in names if n.startswith(root) and not n.endswith("/")}
-    assert len(resources) == 124
+    assert len(resources) == 126
     generated = {n for n in resources if n.startswith(root + "generated/wavelet_schemes/")}
     assert len(generated) == 108
     catalog = wheel.read(root + "generated/wavelet_schemes/scheme_catalog.hpp").decode()
@@ -54,7 +54,9 @@ def test_wheel_metadata_and_runtime_closure(wheel):
     inventory = Path(__file__).resolve().parents[2] / "src/ttwt/resources.cmake"
     source_list = inventory.read_text().split("set(TT_WAVELET_RUNTIME_FILES", 1)[1].split(")", 1)[0]
     expected_sources = {root + p for p in source_list.split()}
-    assert len(expected_sources) == 16
+    assert len(expected_sources) == 18
+    for name in ("interleave.hpp", "deinterleave.hpp"):
+        assert root + "device/kernels/primitives/" + name in expected_sources
     assert resources - generated == expected_sources
     assert all(wheel.read(n) for n in resources)
     dist_info = metadata_paths[0].split("/")[0] + "/"
@@ -72,4 +74,5 @@ def test_installed_extension_runpath():
     assert paths == ["$ORIGIN/../ttnn/build/lib"]
     needed = re.findall(r"\(NEEDED\).*?\[([^]]*)\]", dynamic)
     assert "_ttnncpp.so" in needed and "libtt_metal.so" in needed
+    assert [lib for lib in needed if lib.startswith("libtt-umd.so")] == ["libtt-umd.so.0"]
     assert all("/" not in library for library in needed)

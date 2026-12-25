@@ -13,7 +13,6 @@ inline void _lwt_scale_register_(const std::uint32_t value_reg, const std::uint3
   TTI_SFPNOP;
 }
 
-template <DstTileShape TileShape, uint32_t FaceCount>
 inline void _scale_lwt_tile(const uint32_t tile, const uint32_t scalar_packed) {
   _init_sfpu_config_reg();
 
@@ -26,7 +25,7 @@ inline void _scale_lwt_tile(const uint32_t tile, const uint32_t scalar_packed) {
 
   TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
   math::reset_counters(p_setrwc::SET_ABD_F);
-  math::set_dst_write_addr<TileShape, UnpackDestination::SrcRegs>(0);
+  math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
   _lwt_clear_addr_mod_base_();
   TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 
@@ -37,10 +36,8 @@ inline void _scale_lwt_tile(const uint32_t tile, const uint32_t scalar_packed) {
   TT_SFPLOADI(scalar, sfpi::SFPLOADI_MOD0_LOWER, scalar_packed & 0xFFFF);
 
 #pragma GCC unroll 4
-  for (uint32_t face = 0; face < FaceCount; ++face) {
-    const uint32_t face_base = TileShape == DstTileShape::Tile32x16
-                                   ? _lwt_narrow_dst_base(tile, face)
-                                   : _lwt_dst_base(tile, face);
+  for (uint32_t face = 0; face < 4; ++face) {
+    const uint32_t face_base = _lwt_dst_base(tile, face);
 #pragma GCC unroll 8
     for (uint32_t row = 0; row < 16; row += 4) {
       TT_SFPLOAD(value, sfpi::SFPLOAD_MOD0_FMT_FP32, ADDR_MOD_3, face_base + row);
@@ -62,9 +59,5 @@ inline void _scale_lwt_tile(const uint32_t tile, const uint32_t scalar_packed) {
 } // namespace ckernel::sfpu
 
 inline void scale_tile(const uint32_t tile, const uint32_t scalar_packed) {
-  MATH((ckernel::sfpu::_scale_lwt_tile<DstTileShape::Tile32x32, 4>(tile, scalar_packed)));
-}
-
-inline void scale_narrow_tile(const uint32_t tile, const uint32_t scalar_packed) {
-  MATH((ckernel::sfpu::_scale_lwt_tile<DstTileShape::Tile32x16, 2>(tile, scalar_packed)));
+  MATH((ckernel::sfpu::_scale_lwt_tile(tile, scalar_packed)));
 }

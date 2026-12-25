@@ -39,7 +39,22 @@ set(ENABLE_TRACY
 set(TT_INSTALL
     OFF
     CACHE BOOL "Enable dependency installation rules")
+# The pinned build writes linker scripts into its source runtime tree. Some commands create their
+# directory relative to the build tree instead.
+foreach(_arch wormhole blackhole quasar)
+  file(MAKE_DIRECTORY "${TT_WAVELET_METAL_SOURCE_DIR}/runtime/hw/toolchain/${_arch}")
+endforeach()
 add_subdirectory("${TT_WAVELET_METAL_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/tt-metal" EXCLUDE_FROM_ALL)
+# Keep object-library production ahead of archiving with Makefile generators.
+add_dependencies(hal_1xx wh_hal bh_hal)
+add_dependencies(hal_2xx qa_hal)
 if(TT_WAVELET_BUILD_PYTHON)
   include(${CMAKE_CURRENT_LIST_DIR}/TTNNPython.cmake)
 endif()
+# UMD inherits CMAKE_PROJECT_VERSION from the top-level build. Match the SONAME of the standalone
+# Metalium build distributed in the pinned TTNN wheel.
+get_directory_property(_metal_version DIRECTORY "${TT_WAVELET_METAL_SOURCE_DIR}" DEFINITION
+                                                PROJECT_VERSION)
+get_directory_property(_metal_major DIRECTORY "${TT_WAVELET_METAL_SOURCE_DIR}" DEFINITION
+                                              PROJECT_VERSION_MAJOR)
+set_target_properties(tt-umd PROPERTIES VERSION "${_metal_version}" SOVERSION "${_metal_major}")

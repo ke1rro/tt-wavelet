@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tt_stl/assert.hpp>
 #include <utility>
@@ -56,23 +57,43 @@ constexpr const char *kLwtComputeKernelPath = "compute/lwt_compute.cpp";
 
 constexpr size_t kTensixRuntimeArgWordLimit = 4096;
 constexpr size_t kTensixReservedRuntimeArgWords = 2;
-constexpr uint32_t kIlwtInterleaveBatchSticks = 96;
+// Inverse interleave staging: TRISC2 fills slots of this many sticks, the writer drains them.
+constexpr uint32_t kIlwtSlotSticks = 24;
+constexpr uint32_t kIlwtSlots = 4;
+constexpr uint32_t kIlwtJobBytes = 32;
+// Share of each chunk's output sticks that TRISC2 interleaves, in 1/256 (the writer does the rest).
+constexpr uint32_t kIlwtTrisc2Share = 160;
+// Share of each forward chunk's bulk input range that the writer deinterleaves, in 1/256.
+constexpr uint32_t kLwtWriterShare = 128;
 
+// A 1D device tensor is flat ([W] or [B,1,1,W]: one page per batch item, held by a single DRAM
+// bank) or paged ([S,P] or [B,1,S,P]: P values per page, P a multiple of 32, pages interleaved
+// across the DRAM banks). page_width is 0 for flat tensors.
 struct Logical1DShape {
   uint32_t batch_count{1};
   uint32_t length{0};
   bool rank_four{false};
+  uint32_t page_width{0};
 };
+
+[[nodiscard]] uint32_t paged_width(const uint32_t width, const char *tensor_name) {
+  TT_FATAL(width >= kStickWidth && width % kStickWidth == 0,
+           "{} paged shape requires a page width that is a positive multiple of {}, got {}",
+           tensor_name, kStickWidth, width);
+  TT_FATAL(width <= kMaxPageWidth, "{} page width {} exceeds the supported maximum {}", tensor_name,
+           width, kMaxPageWidth);
+  return width;
+}
 
 [[nodiscard]] Logical1DShape logical_1d_shape(const ttnn::Tensor &tensor, const char *tensor_name) {
   const auto &shape = tensor.logical_shape();
   if (shape.rank() == 2) {
-    TT_FATAL(shape[1] == kStickWidth, "{} stick-native rank-2 shape requires W == {}, got {}",
-             tensor_name, kStickWidth, shape[1]);
+    const uint32_t width = paged_width(shape[1], tensor_name);
     return Logical1DShape{
         .batch_count = 1,
-        .length = checked_u32(static_cast<uint64_t>(shape[0]) * shape[1], tensor_name),
+        .length = checked_u32(static_cast<uint64_t>(shape[0]) * width, tensor_name),
         .rank_four = false,
+        .page_width = width,
     };
   }
   if (shape.rank() == 1) {
@@ -82,19 +103,19 @@ struct Logical1DShape {
         .rank_four = false,
     };
   }
-  TT_FATAL(shape.rank() == 4,
-           "{} must have shape [S,32], [W], [B,1,S,32], or [B,1,1,W], got rank {}", tensor_name,
-           shape.rank());
+  TT_FATAL(shape.rank() == 4, "{} must have shape [S,P], [W], [B,1,S,P], or [B,1,1,W], got rank {}",
+           tensor_name, shape.rank());
   TT_FATAL(shape[0] > 0, "{} batch dimension must be positive", tensor_name);
   TT_FATAL(shape[1] == 1, "{} requires C == 1, got {}", tensor_name, shape[1]);
-  if (shape[3] == kStickWidth && shape[2] > 1) {
+  if (shape[2] != 1) {
+    const uint32_t width = paged_width(shape[3], tensor_name);
     return Logical1DShape{
         .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
-        .length = checked_u32(static_cast<uint64_t>(shape[2]) * shape[3], tensor_name),
+        .length = checked_u32(static_cast<uint64_t>(shape[2]) * width, tensor_name),
         .rank_four = true,
+        .page_width = width,
     };
   }
-  TT_FATAL(shape[2] == 1, "{} requires H == 1, got {}", tensor_name, shape[2]);
   return Logical1DShape{
       .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
       .length = checked_u32(shape[3], tensor_name),
@@ -102,26 +123,51 @@ struct Logical1DShape {
   };
 }
 
-[[nodiscard]] Logical1DShape logical_1d_signal_shape(const ttnn::Tensor &tensor,
-                                                     const char *tensor_name) {
-  const auto &shape = tensor.logical_shape();
-  if (shape.rank() == 1) {
-    return Logical1DShape{
-        .batch_count = 1,
-        .length = checked_u32(shape[0], tensor_name),
-        .rank_four = false,
-    };
+// The forward input's signal length: the whole flat tensor, or for a paged tensor the
+// input_length leading values (default all S * P), which must reach into the last page.
+[[nodiscard]] Logical1DShape forward_input_shape(const ttnn::Tensor &tensor,
+                                                 const std::optional<uint32_t> &input_length,
+                                                 const char *tensor_name) {
+  Logical1DShape shape = logical_1d_shape(tensor, tensor_name);
+  if (!input_length.has_value()) {
+    return shape;
   }
-  TT_FATAL(shape.rank() == 4, "{} must have shape [W] or [B,1,1,W], got rank {}", tensor_name,
-           shape.rank());
-  TT_FATAL(shape[0] > 0, "{} batch dimension must be positive", tensor_name);
-  TT_FATAL(shape[1] == 1, "{} requires C == 1, got {}", tensor_name, shape[1]);
-  TT_FATAL(shape[2] == 1, "{} requires H == 1, got {}", tensor_name, shape[2]);
-  return Logical1DShape{
-      .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
-      .length = checked_u32(shape[3], tensor_name),
-      .rank_four = true,
-  };
+  // [B,1,1,W] is flat unless a shorter valid length identifies a padded page.
+  if (shape.rank_four && shape.page_width == 0 && *input_length < shape.length) {
+    shape.page_width = paged_width(shape.length, tensor_name);
+  }
+  if (shape.page_width == 0) {
+    TT_FATAL(*input_length == shape.length,
+             "{} input_length {} must equal the flat tensor length {}", tensor_name, *input_length,
+             shape.length);
+    return shape;
+  }
+  TT_FATAL(*input_length <= shape.length && shape.length - *input_length < shape.page_width,
+           "{} input_length {} must lie in the last page of the paged tensor ({} values, {} per "
+           "page)",
+           tensor_name, *input_length, shape.length, shape.page_width);
+  shape.length = *input_length;
+  return shape;
+}
+
+[[nodiscard]] Logical1DShape inverse_input_shape(const ttnn::Tensor &tensor,
+                                                 const Ilwt1DParams &params) {
+  Logical1DShape shape = logical_1d_shape(tensor, "IDWT approximation");
+  // Preserve the flat interpretation for canonical and stick-padded coefficients.
+  // A larger tail in [B,1,1,P] can only come from a single wider page.
+  if (shape.rank_four && shape.page_width == 0) {
+    const uint32_t valid = dwt_coefficient_length(params.original_length, params.scheme_id);
+    if (shape.length >= valid && shape.length - valid >= kStickWidth) {
+      shape.page_width = paged_width(shape.length, "IDWT approximation");
+    }
+  }
+  return shape;
+}
+
+// Coefficients may carry up to one page of unused tail values (one stick for flat tensors, which
+// accepts a flattened stick-native output).
+[[nodiscard]] uint32_t coefficient_page_width(const Logical1DShape &shape) {
+  return shape.page_width != 0 ? shape.page_width : kStickWidth;
 }
 
 [[nodiscard]] uint32_t pages_per_batch_item(const ttnn::Tensor &tensor, const uint32_t batch_count,
@@ -165,18 +211,19 @@ void validate_1d_tensor(const ttnn::Tensor &tensor, const char *tensor_name) {
            tensor_name, tensor.buffer()->size(), physical_bytes);
 }
 
+// Outputs are paged with the input's page width, or 32-value (128 B) pages for flat inputs.
 [[nodiscard]] tt::tt_metal::TensorSpec output_spec_1d(const Logical1DShape &input_shape,
                                                       const uint32_t length,
                                                       const ttnn::MemoryConfig &memory_config) {
-  const uint32_t stick_count =
-      checked_u32(tt::div_up(length, kStickWidth), "1D wavelet output stick count");
+  const uint32_t width = coefficient_page_width(input_shape);
+  const uint32_t page_count = checked_u32(tt::div_up(length, width), "1D wavelet output pages");
   const ttnn::Shape output_shape =
-      input_shape.rank_four ? ttnn::Shape({input_shape.batch_count, 1, stick_count, kStickWidth})
-                            : ttnn::Shape({stick_count, kStickWidth});
+      input_shape.rank_four ? ttnn::Shape({input_shape.batch_count, 1, page_count, width})
+                            : ttnn::Shape({page_count, width});
   return tt::tt_metal::TensorSpec(
-      output_shape, tt::tt_metal::TensorLayout(
-                        ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
-                        memory_config, tt::tt_metal::Alignment{kStickWidth}));
+      output_shape, tt::tt_metal::TensorLayout(ttnn::DataType::FLOAT32,
+                                               tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                               memory_config, tt::tt_metal::Alignment{width}));
 }
 
 void validate_preallocated_output(const ttnn::Tensor &output,
@@ -207,19 +254,20 @@ constexpr uint32_t kReaderConfigCb = tt::CBIndex::c_6;
 constexpr uint32_t kWriterConfigCb = tt::CBIndex::c_7;
 constexpr uint32_t kInputCacheCb = tt::CBIndex::c_8;
 constexpr uint32_t kInterleaveCb = tt::CBIndex::c_9;
+constexpr uint32_t kJobCb = tt::CBIndex::c_10;
+constexpr uint32_t kOwnInterleaveCb = tt::CBIndex::c_11;
+constexpr uint32_t kPartCb = tt::CBIndex::c_12;
 constexpr uint32_t kStagingBytes = 4U * 1024U + 256U; // 4 KiB DMA piece + 256 B reader slack
 constexpr uint32_t kReservedL1Bytes = 64U * 1024U;
 
-// Two frame sets double-buffer chunks so reader, compute and writer overlap.
-[[nodiscard]] uint32_t frame_sets() { return 2; }
+// Frame sets in flight: with three, the reader fills one chunk while compute and the writer work on
+// the two before it.
+constexpr uint32_t kFrameSets = 3;
 
 // Chunks per core: enough to overlap the pipeline stages, but each chunk must be long enough to
 // amortize its fixed per-route and per-chunk costs. The inverse also caps chunk length.
-[[nodiscard]] uint32_t chunks_per_core(const uint32_t sets, const bool inverse,
-                                       const size_t samples_per_core, const size_t routes) {
-  if (sets < 2) {
-    return 1;
-  }
+[[nodiscard]] uint32_t chunks_per_core(const bool inverse, const size_t samples_per_core,
+                                       const size_t routes) {
   constexpr uint32_t kMinChunks = 8;
   constexpr size_t kInverseChunkSamples = 8192;
   const uint32_t policy = inverse
@@ -260,7 +308,7 @@ struct ProgramInputs {
     const uint32_t chunks_per_sample, const uint32_t input_pages_per_sample,
     const uint32_t output_pages_per_sample, const uint32_t l1_alignment_bytes) {
   tt::tt_metal::ProgramDescriptor descriptor;
-  const uint32_t sets = frame_sets();
+  const uint32_t sets = kFrameSets;
   const uint32_t set_pages = plan.total_datums / frame_protocol::kPageElements;
   const uint32_t set_bytes = plan.total_datums * static_cast<uint32_t>(sizeof(float));
   add_circular_buffer(descriptor, cores, kFramesCb, sets * set_pages,
@@ -269,16 +317,25 @@ struct ProgramInputs {
     add_circular_buffer(descriptor, cores, cb, sets, l1_alignment_bytes);
   }
   add_circular_buffer(descriptor, cores, kRouteCb, 1, l1_alignment_bytes);
-  add_circular_buffer(descriptor, cores, kStagingCb, 1, kStagingBytes);
+  // Two staging buffers of kStagingBytes each (see pipelined_pieces in the reader).
+  add_circular_buffer(descriptor, cores, kStagingCb, 1, 2U * kStagingBytes);
   add_circular_buffer(descriptor, cores, kReaderConfigCb, 1,
                       device_protocol::kLwtChunkConfigPageBytes);
   add_circular_buffer(descriptor, cores, kWriterConfigCb, 1,
                       device_protocol::kLwtChunkConfigPageBytes);
   add_circular_buffer(descriptor, cores, kInputCacheCb, device_protocol::kLwtCacheStickCount,
                       device_protocol::kStickBytes);
-  const uint32_t interleave_sticks = io.inverse ? kIlwtInterleaveBatchSticks : 1U;
-  add_circular_buffer(descriptor, cores, kInterleaveCb, interleave_sticks,
-                      device_protocol::kStickBytes);
+  if (io.inverse) {
+    add_circular_buffer(descriptor, cores, kInterleaveCb, kIlwtSlots,
+                        kIlwtSlotSticks * device_protocol::kStickBytes);
+    add_circular_buffer(descriptor, cores, kJobCb, sets, kIlwtJobBytes);
+    add_circular_buffer(descriptor, cores, kOwnInterleaveCb, 1,
+                        2U * kIlwtSlotSticks * device_protocol::kStickBytes);
+  } else {
+    // The writer's own input staging and its per-chunk token to the reader.
+    add_circular_buffer(descriptor, cores, kOwnInterleaveCb, 1, 2U * kStagingBytes);
+    add_circular_buffer(descriptor, cores, kPartCb, sets, l1_alignment_bytes);
+  }
 
   std::vector<uint32_t> reader_compile_args = {
       kReaderConfigCb,  kInputCacheCb,
@@ -286,19 +343,32 @@ struct ProgramInputs {
       kFramesCb,        kStagingCb,
       kStagingBytes,    static_cast<uint32_t>(io.inverse),
       io.boundary_mode, io.input0->page_size(),
+      kPartCb,          kLwtWriterShare,
   };
   tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(reader_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.input0).append_to(reader_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.input1).append_to(reader_compile_args);
 
   std::vector<uint32_t> writer_compile_args = {
-      kWriterConfigCb,   kDoneCb,
-      kFreeCb,           kFramesCb,
-      kInterleaveCb,     io.output0->page_size(),
-      interleave_sticks, static_cast<uint32_t>(io.inverse),
+      kWriterConfigCb,
+      kDoneCb,
+      kFreeCb,
+      kFramesCb,
+      kInterleaveCb,
+      io.output0->page_size(),
+      kIlwtSlotSticks,
+      static_cast<uint32_t>(io.inverse),
+      kJobCb,
+      kOwnInterleaveCb,
+      kIlwtTrisc2Share,
+      kPartCb,
+      kLwtWriterShare,
+      kStagingBytes,
+      io.input0->page_size(),
   };
   tt::tt_metal::TensorAccessorArgs(*chunk_config).append_to(writer_compile_args);
   tt::tt_metal::TensorAccessorArgs(*io.output0).append_to(writer_compile_args);
+  tt::tt_metal::TensorAccessorArgs(*io.input0).append_to(writer_compile_args);
 
   std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
       NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
@@ -327,12 +397,14 @@ struct ProgramInputs {
       ttwt::detail::runtime_resources::kernel_path(kLwtComputeKernelPath);
   compute_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
   compute_descriptor.core_ranges = cores;
-  compute_descriptor.compile_time_args = {kFramesCb, kReadyCb, kRouteCb, kDoneCb};
+  compute_descriptor.compile_time_args = {kFramesCb, kReadyCb,      kRouteCb,       kDoneCb,
+                                          kJobCb,    kInterleaveCb, kIlwtSlotSticks};
   if (io.inverse) {
     compute_descriptor.defines = {
         {"ILWT_SCHEME_HEADER", ttwt::detail::runtime_resources::scheme_header(io.scheme_header)},
         {"ILWT_SCHEME_TYPE", io.scheme_type},
         {"ILWT_INLINE_INVERSE_SCALE", "1"},
+        {"LWT_T2_INTERLEAVE", "1"},
     };
   } else {
     compute_descriptor.defines = {
@@ -393,6 +465,9 @@ struct ProgramInputs {
     writer_args.push_back(io.left_pad);
     writer_args.push_back(sets);
     writer_args.push_back(set_bytes);
+    writer_args.push_back(const_cast<tt::tt_metal::Buffer *>(io.input0));
+    writer_args.push_back(io.inverse ? 0U : io.input1_or_length);
+    writer_args.push_back(input_pages_per_sample);
     writer_descriptor.emplace_runtime_args(core_work.core, writer_args);
   }
 
@@ -409,7 +484,8 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
                        const ttnn::MeshCoordinateRangeSet &tensor_coords) {
   auto &mesh_device = *tensor_args.input.device();
   const auto &input_buffer = *tensor_args.input.buffer();
-  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const Logical1DShape input_shape =
+      forward_input_shape(tensor_args.input, operation_attributes.input_length, "DWT input");
   const SignalBuffer input{
       .length = input_shape.length,
       .stick_width = kStickWidth,
@@ -426,12 +502,11 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{input_shape.batch_count})));
   constexpr size_t expected_route_count = executable_step_count<Scheme>() - 1U;
-  const FramePlan plan = make_forward_frame_plan(
+  FramePlan plan = make_forward_frame_plan(
       full_plan, Scheme::delay_even, Scheme::delay_odd,
-      sample_cores * chunks_per_core(frame_sets(), false,
-                                     tt::div_up(size_t{input_shape.length}, sample_cores),
+      sample_cores * chunks_per_core(false, tt::div_up(size_t{input_shape.length}, sample_cores),
                                      expected_route_count),
-      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
+      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / kFrameSets);
   TT_FATAL(plan.routes.size() == expected_route_count,
            "DWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
            expected_route_count);
@@ -444,8 +519,8 @@ build_forward_workload(const Lwt1DParams &operation_attributes, const Lwt1DInput
       mesh_device, std::min(worker_cores, total_work_items),
       "LWT active core count exceeds the worker grid");
   auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes, plan.chunk_words,
-      workload, "Wavelet metadata payload");
+      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes,
+      std::move(plan.chunk_words), workload, "Wavelet metadata payload");
   const std::vector<CoreChunkWork> work =
       wavelet_program_utils::partition_chunk_work(cores, total_work_items, "LWT");
   log_debug(tt::LogOp,
@@ -491,10 +566,10 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
   const auto &approximation_buffer = *tensor_args.approximation.buffer();
   const auto &detail_buffer = *tensor_args.detail.buffer();
   const Logical1DShape coefficient_shape =
-      logical_1d_shape(tensor_args.approximation, "IDWT approximation");
+      inverse_input_shape(tensor_args.approximation, operation_attributes);
   const LiftingInversePlan full_plan = make_inverse_lifting_plan<Scheme>(
       operation_attributes.original_length, coefficient_shape.length,
-      operation_attributes.boundary_mode);
+      operation_attributes.boundary_mode, coefficient_page_width(coefficient_shape));
   TT_FATAL(frame_plan_supported(full_plan.forward_trace),
            "IDWT original length {} is too short for {}: a lifting step needs more samples than "
            "one split stream holds",
@@ -504,13 +579,13 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
   const uint32_t sample_cores = static_cast<uint32_t>(std::max<size_t>(
       1, tt::div_up(static_cast<size_t>(worker_cores), size_t{coefficient_shape.batch_count})));
   constexpr size_t expected_route_count = executable_step_count<InverseScheme>() - 2U;
-  const FramePlan plan = make_inverse_frame_plan(
+  FramePlan plan = make_inverse_frame_plan(
       full_plan, Scheme::delay_even, Scheme::delay_odd,
       sample_cores *
-          chunks_per_core(frame_sets(), true,
+          chunks_per_core(true,
                           tt::div_up(size_t{operation_attributes.original_length}, sample_cores),
                           expected_route_count),
-      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / frame_sets());
+      sample_cores, frames_budget(operation_attributes.available_l1_bytes) / kFrameSets);
   TT_FATAL(plan.routes.size() == expected_route_count,
            "IDWT planner produced {} routes, but the kernel ABI requires {}", plan.routes.size(),
            expected_route_count);
@@ -524,8 +599,8 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
       mesh_device, std::min(worker_cores, total_work_items),
       "ILWT active core count exceeds the worker grid");
   auto chunk_config = wavelet_program_utils::upload_replicated_dram_metadata(
-      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes, plan.chunk_words,
-      workload, "Wavelet metadata payload");
+      mesh_device, plan.chunk_count, device_protocol::kLwtChunkConfigPageBytes,
+      std::move(plan.chunk_words), workload, "Wavelet metadata payload");
   const std::vector<CoreChunkWork> work =
       wavelet_program_utils::partition_chunk_work(cores, total_work_items, "ILWT");
   log_debug(tt::LogOp,
@@ -565,7 +640,8 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
 void validate_forward_inputs(const Lwt1DParams &operation_attributes,
                              const Lwt1DInputs &tensor_args) {
   validate_1d_tensor(tensor_args.input, "DWT input");
-  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const Logical1DShape input_shape =
+      forward_input_shape(tensor_args.input, operation_attributes.input_length, "DWT input");
   validate_output_memory_config(operation_attributes.output_memory_config, "DWT");
   TT_FATAL(operation_attributes.scheme_id != SchemeId::kUnknown,
            "DWT received an invalid wavelet scheme identifier");
@@ -602,7 +678,7 @@ void validate_inverse_inputs(const Ilwt1DParams &operation_attributes,
   validate_1d_tensor(tensor_args.approximation, "IDWT approximation input");
   validate_1d_tensor(tensor_args.detail, "IDWT detail input");
   const Logical1DShape coefficient_shape =
-      logical_1d_shape(tensor_args.approximation, "IDWT approximation input");
+      inverse_input_shape(tensor_args.approximation, operation_attributes);
   validate_output_memory_config(operation_attributes.output_memory_config, "IDWT");
   wavelet_tensor_validation::validate_same_device(
       tensor_args.detail, tensor_args.approximation.device(),
@@ -624,11 +700,12 @@ void validate_inverse_inputs(const Ilwt1DParams &operation_attributes,
 
   const uint32_t expected_coefficient_length =
       dwt_coefficient_length(operation_attributes.original_length, operation_attributes.scheme_id);
+  const uint32_t page_width = coefficient_page_width(coefficient_shape);
   const bool coefficient_length_valid =
       coefficient_shape.length == expected_coefficient_length ||
       (coefficient_shape.length >= expected_coefficient_length &&
-       coefficient_shape.length % kStickWidth == 0 &&
-       coefficient_shape.length - expected_coefficient_length < kStickWidth);
+       coefficient_shape.length % page_width == 0 &&
+       coefficient_shape.length - expected_coefficient_length < page_width);
   TT_FATAL(coefficient_length_valid,
            "IDWT coefficient length {} does not match expected length {} for original length {}",
            coefficient_shape.length, expected_coefficient_length,
@@ -668,7 +745,8 @@ void validate_lwt_1d(const Lwt1DParams &operation_attributes, const Lwt1DInputs 
 
 Lwt1DOutputSpecs compute_lwt_1d_output_specs(const Lwt1DParams &operation_attributes,
                                              const Lwt1DInputs &tensor_args) {
-  const Logical1DShape input_shape = logical_1d_signal_shape(tensor_args.input, "DWT input");
+  const Logical1DShape input_shape =
+      forward_input_shape(tensor_args.input, operation_attributes.input_length, "DWT input");
   const uint32_t coefficient_length =
       dwt_coefficient_length(input_shape.length, operation_attributes.scheme_id);
   auto spec =
@@ -704,7 +782,7 @@ void validate_ilwt_1d(const Ilwt1DParams &operation_attributes, const Ilwt1DInpu
 
 tt::tt_metal::TensorSpec compute_ilwt_1d_output_spec(const Ilwt1DParams &operation_attributes,
                                                      const Ilwt1DInputs &tensor_args) {
-  return output_spec_1d(logical_1d_shape(tensor_args.approximation, "IDWT approximation"),
+  return output_spec_1d(inverse_input_shape(tensor_args.approximation, operation_attributes),
                         operation_attributes.original_length,
                         operation_attributes.output_memory_config);
 }

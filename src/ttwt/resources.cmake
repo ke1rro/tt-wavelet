@@ -1,5 +1,4 @@
-# Runtime JIT closure verified by source traversal and Phase 4A dependency manifests. Paths are
-# relative to src/ttwt; these are runtime resources, not a C++ SDK.
+# JIT sources and headers relative to src/ttwt. Generated scheme headers are appended below.
 set(TT_WAVELET_RUNTIME_FILES
     common/boundary.hpp
     common/signal_extension.hpp
@@ -9,6 +8,8 @@ set(TT_WAVELET_RUNTIME_FILES
     device/kernels/dataflow/lwt_2d_writer.cpp
     device/kernels/dataflow/lwt_reader.cpp
     device/kernels/dataflow/lwt_writer.cpp
+    device/kernels/primitives/deinterleave.hpp
+    device/kernels/primitives/interleave.hpp
     device/kernels/primitives/stick_cache.hpp
     device/kernels/sfpi/horizontal_stencil_sfpi.h
     device/kernels/sfpi/lwt_sfpi_common.h

@@ -69,12 +69,16 @@ cache_source_sticks(const SrcAccessor &src, StickReadCache &cache, const uint32_
 
   cache_buffer.reserve_back(reserve_sticks);
   const uint32_t cache_l1_addr = cache_buffer.get_write_ptr();
-  const bool page_per_stick = cache.page_size == cache.stick_nbytes;
+  // A flat source ([W], one page per batch item) holds the whole signal in its first page; a paged
+  // source ([S,P], P a multiple of the stick width) holds P values per page, so no stick straddles
+  // a page.
+  const uint32_t page_elements = cache.page_size / sizeof(float);
+  const bool single_page = page_elements >= source_length;
 #pragma GCC unroll 8
   for (uint32_t i = 0; i < reserve_sticks; ++i) {
     const uint32_t stick_index = source_stick + i;
     const bool is_cached_stick = i < cached_sticks;
-    const bool is_partial_tail = is_cached_stick && !page_per_stick &&
+    const bool is_partial_tail = is_cached_stick && single_page &&
                                  stick_index + 1 == source_stick_count &&
                                  source_length % cache.stick_width != 0;
     const uint32_t read_nbytes =
@@ -90,8 +94,11 @@ cache_source_sticks(const SrcAccessor &src, StickReadCache &cache, const uint32_
     if (!is_cached_stick) {
       continue;
     }
-    const uint32_t page_id = page_per_stick ? cache.source_page + stick_index : cache.source_page;
-    const uint32_t page_offset = page_per_stick ? 0 : stick_index * cache.stick_nbytes;
+    const uint32_t first_element = stick_index * cache.stick_width;
+    const uint32_t page_id =
+        single_page ? cache.source_page : cache.source_page + first_element / page_elements;
+    const uint32_t page_offset =
+        (single_page ? first_element : first_element % page_elements) * sizeof(float);
     noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
         src, CoreLocalMem<uint32_t>(cache_l1_addr + i * cache.stick_nbytes), read_nbytes,
         {.page_id = page_id, .offset_bytes = page_offset}, {});

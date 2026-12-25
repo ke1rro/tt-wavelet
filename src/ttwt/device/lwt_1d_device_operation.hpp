@@ -28,6 +28,7 @@ struct Lwt1DDeviceOperation {
 Lwt1DOutputs lwt(const ttnn::Tensor &input, operations::wavelet::SchemeId scheme_id,
                  operations::wavelet::BoundaryMode boundary_mode,
                  const ttnn::MemoryConfig &output_memory_config,
-                 const std::optional<Lwt1DOutputs> &preallocated_outputs = std::nullopt);
+                 const std::optional<Lwt1DOutputs> &preallocated_outputs = std::nullopt,
+                 std::optional<uint32_t> input_length = std::nullopt);
 
 } // namespace ttwt::prim

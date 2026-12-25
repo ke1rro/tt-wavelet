@@ -16,9 +16,8 @@
 #include <vector>
 
 #include "ttwt/common/signal_extension.hpp"
-#include "ttwt/generated/wavelet_schemes/bior3_9.hpp"
-#include "ttwt/generated/wavelet_schemes/coif17.hpp"
-#include "ttwt/generated/wavelet_schemes/db20.hpp"
+#include "ttwt/generated/wavelet_schemes/scheme_dispatch.hpp"
+#include "ttwt/planner/plan_2d.hpp"
 #include "ttwt/planner/inverse_plan.hpp"
 #include "ttwt/planner/static_scheme.hpp"
 
@@ -326,6 +325,53 @@ TEST(WaveletPlanner, HaarSymmetricTwoDimensionalApproximationMatchesPyWavelets) 
     }
   }
   expect_values_near(approximation, {7.0F, 11.0F, 23.0F, 27.0F});
+}
+
+void check_chunks(const auto &plan, size_t stride, size_t expected, size_t width = 1) {
+  using namespace wavelet::frame_protocol;
+  ASSERT_EQ(plan.chunk_words.size(), plan.chunk_count * stride);
+  size_t end = 0;
+  for (size_t i = 0; i < plan.chunk_words.size(); i += stride) {
+    const auto *words = plan.chunk_words.data() + i;
+    EXPECT_EQ(words[kOutBegin], end);
+    EXPECT_GT(words[kOutLength], 0U);
+    end += words[kOutLength];
+    EXPECT_LE(uint64_t{words[kInitDatum0]} + width * words[kInitLength0], plan.total_datums);
+    EXPECT_LE(uint64_t{words[kInitDatum1]} + width * words[kInitLength1], plan.total_datums);
+  }
+  EXPECT_EQ(end, expected);
+}
+
+TEST(WaveletPlanner, CatalogChunksCoverEveryOutputOnce) {
+  using namespace wavelet;
+  for (const auto &scheme : kSchemeInfos) {
+    SCOPED_TRACE(scheme.name);
+    dispatch_scheme(scheme.name, [&]<typename Scheme>() {
+      constexpr int even = Scheme::delay_even;
+      constexpr int odd = Scheme::delay_odd;
+      for (size_t n : {33, 512, 65537}) {
+        SCOPED_TRACE(n);
+        const size_t c = (n + scheme.tap_size - 1) / 2;
+        const auto inverse = make_inverse_lifting_plan<Scheme>(n, tt::round_up(c, size_t{256}),
+                                                               BoundaryMode::kSmooth, 256);
+        const auto &forward = inverse.forward_trace;
+        constexpr uint64_t budget = 320 * 1024;
+        check_chunks(make_forward_frame_plan(forward, even, odd, 8, 8, budget),
+                     frame_protocol::kChunkWordCount, c);
+        check_chunks(make_inverse_frame_plan(inverse, even, odd, 8, 8, budget),
+                     frame_protocol::kChunkWordCount, n);
+        constexpr auto strip = plan_2d_protocol::kStripWidth;
+        check_chunks(make_forward_axis_plan(forward, even, odd, 512, strip, 1),
+                     plan_2d_protocol::kChunkWords, c, strip);
+        check_chunks(make_inverse_axis_plan(inverse, even, odd, 512, strip, 1),
+                     plan_2d_protocol::kChunkWords, n, strip);
+        check_chunks(make_forward_axis_plan(forward, even, odd, c, 1, 2),
+                     plan_2d_protocol::kChunkWords, c);
+        check_chunks(make_inverse_axis_plan(inverse, even, odd, n, 1, 2),
+                     plan_2d_protocol::kChunkWords, n);
+      }
+    });
+  }
 }
 
 TEST(WaveletPlanner, ForwardPlanEnforcesStickAndSignedIndexContracts) {

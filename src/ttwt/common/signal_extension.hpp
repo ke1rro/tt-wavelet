@@ -349,34 +349,12 @@ evaluate_antireflect_index_i32(const AntireflectIndexI32 &extended, const uint32
   return base + (static_cast<float>(extended.period_quotient) * 2.0F) * (last - first);
 }
 
-template <typename SourceReader>
-[[nodiscard]] WAVELET_EXTENSION_ALWI float
-evaluate_smooth_index_i32(const SmoothIndexI32 &extended,
-                          const SourceReader &read_source) noexcept {
-  if (!extended.affine) {
-    return read_source(extended.source_index);
-  }
-  const float edge = read_source(extended.source_index);
-  const float neighbor = read_source(extended.auxiliary_index);
-  return edge + static_cast<float>(extended.distance) * (edge - neighbor);
-}
-
 template <BoundaryMode Mode, typename SourceReader>
 [[nodiscard]] WAVELET_EXTENSION_ALWI float
 evaluate_extended_index_i32(const ExtendedIndexI32 &extended, const uint32_t length,
                             const SourceReader &read_source) noexcept {
   static_assert(is_supported_lwt_boundary_mode(Mode), "Unsupported signal-extension mode");
   return detail::BoundaryExtensionPolicy<Mode>::evaluate_i32(extended, length, read_source);
-}
-
-template <typename SourceIndexConsumer>
-WAVELET_EXTENSION_ALWI void
-visit_smooth_source_indices_i32(const SmoothIndexI32 &extended,
-                                const SourceIndexConsumer &consume) noexcept {
-  consume(extended.source_index);
-  if (extended.affine) {
-    consume(extended.auxiliary_index);
-  }
 }
 
 template <BoundaryMode Mode, typename SourceIndexConsumer>

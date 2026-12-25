@@ -29,13 +29,15 @@ Lwt1DDeviceOperation::create_output_tensors(const operation_attributes_t &operat
 Lwt1DOutputs lwt(const ttnn::Tensor &input, const operations::wavelet::SchemeId scheme_id,
                  const operations::wavelet::BoundaryMode boundary_mode,
                  const ttnn::MemoryConfig &output_memory_config,
-                 const std::optional<Lwt1DOutputs> &preallocated_outputs) {
+                 const std::optional<Lwt1DOutputs> &preallocated_outputs,
+                 const std::optional<uint32_t> input_length) {
   return ttnn::device_operation::launch<Lwt1DDeviceOperation>(
       Lwt1DParams{
           .scheme_id = scheme_id,
           .boundary_mode = boundary_mode,
           .available_l1_bytes = detail::quantized_available_l1_bytes(input.device()),
           .output_memory_config = output_memory_config,
+          .input_length = input_length,
       },
       Lwt1DInputs{
           .input = input,

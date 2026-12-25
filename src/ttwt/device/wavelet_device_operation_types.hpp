@@ -30,6 +30,8 @@ struct Lwt1DParams {
   operations::wavelet::BoundaryMode boundary_mode;
   uint32_t available_l1_bytes;
   ttnn::MemoryConfig output_memory_config;
+  // Signal length of a paged [S,P] input; unset means all S * P values.
+  std::optional<uint32_t> input_length;
 };
 
 struct Lwt1DInputs {

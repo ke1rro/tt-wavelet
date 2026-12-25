@@ -343,7 +343,8 @@ propagate_requirements(const LiftingForwardPlan &plan, const IndexInterval targe
 template <typename Scheme>
 [[nodiscard]] LiftingInversePlan
 make_inverse_lifting_plan(const size_t original_length, const size_t coefficient_length,
-                          const BoundaryMode boundary_mode = BoundaryMode::kSymmetric) {
+                          const BoundaryMode boundary_mode = BoundaryMode::kSymmetric,
+                          const size_t coefficient_page_width = kStickWidth) {
   static_assert(Scheme::tap_size > 0, "Static lifting schemes must have a positive tap size");
   TT_FATAL(original_length > 0, "Inverse lifting requires a non-empty output signal");
   const SignalBuffer original{
@@ -352,10 +353,10 @@ make_inverse_lifting_plan(const size_t original_length, const size_t coefficient
       .element_size_bytes = sizeof(float),
   };
   LiftingForwardPlan trace = make_forward_lifting_plan<Scheme>(original, boundary_mode);
-  const bool length_valid =
-      coefficient_length == trace.output_length ||
-      (coefficient_length >= trace.output_length && coefficient_length % kStickWidth == 0 &&
-       (coefficient_length - trace.output_length) < kStickWidth);
+  const bool length_valid = coefficient_length == trace.output_length ||
+                            (coefficient_length >= trace.output_length &&
+                             coefficient_length % coefficient_page_width == 0 &&
+                             (coefficient_length - trace.output_length) < coefficient_page_width);
   TT_FATAL(length_valid,
            "ILWT coefficient length {} does not match expected length {} for original length {}",
            coefficient_length, trace.output_length, original_length);
