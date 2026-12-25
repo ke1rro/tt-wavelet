@@ -464,8 +464,9 @@ def test_paged_1d_boundary_modes(device: ttnn.MeshDevice, boundary_mode: str) ->
     assert_fp32_close_1d(reconstructed, signal, atol=2e-4)
 
 
-def test_paged_1d_batched_and_default_input_length(device: ttnn.MeshDevice) -> None:
-    batch, length, page_width = 3, 3001, 128
+@pytest.mark.parametrize("length", [37, 129, 3001])
+def test_paged_1d_batched_and_default_input_length(device: ttnn.MeshDevice, length: int) -> None:
+    batch, page_width = 3, 128
     values = torch.arange(batch * length, dtype=torch.float32).reshape(batch, 1, 1, length)
     signal = torch.sin(values * 0.031) + values * 1e-4
     approximation, detail = ttwt.dwt(

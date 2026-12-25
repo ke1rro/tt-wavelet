@@ -34,7 +34,8 @@ physical device, either flat with shape ``[W]`` or ``[B,1,1,W]``, or paged with
 shape ``[S,P]`` or ``[B,1,S,P]``. A paged tensor holds the signal as ``S`` pages of
 ``P`` values, ``P`` a multiple of 32 up to 8192, and ``input_length`` (default
 ``S*P``) gives the number of valid leading values, which must reach into the last
-page. A flat tensor is a single page per batch item, so it sits in one DRAM bank;
+page. A single row ``[B,1,1,W]`` is flat unless a shorter ``input_length`` is supplied.
+A flat tensor is a single page per batch item, so it sits in one DRAM bank;
 a paged tensor spreads its pages across all banks and is much faster for long
 signals (``P=256``, 1 KiB pages, is a good default). Outputs remain INTERLEAVED
 DRAM tensors and preserve the optional batch dimensions.
@@ -67,7 +68,8 @@ Compute one level of the FP32 1D Inverse Discrete Wavelet Transform.
 INTERLEAVED FLOAT32 tensors, flat with shape ``[Wc]``/``[B,1,1,Wc]`` or paged with
 shape ``[S,P]``/``[B,1,S,P]`` (``P`` a multiple of 32, as returned by ``ttwt.dwt``),
 in DRAM or L1 on the same device. A paged pair may carry less than one page of
-unused tail values.
+unused tail values. Ambiguous ``[B,1,1,Wc]`` coefficients with fewer than 32
+unused values retain the flat output convention (``P=32``).
 Their placements may differ. The output remains an INTERLEAVED DRAM tensor.
 ``original_length`` restores the exact odd or even logical length and must be
 consistent with the coefficient shape, wavelet, and boundary mode.

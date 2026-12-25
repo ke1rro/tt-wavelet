@@ -113,7 +113,7 @@ struct Logical1DShape {
            tensor_name, shape.rank());
   TT_FATAL(shape[0] > 0, "{} batch dimension must be positive", tensor_name);
   TT_FATAL(shape[1] == 1, "{} requires C == 1, got {}", tensor_name, shape[1]);
-  if (shape[2] > 1) {
+  if (shape[2] != 1) {
     const uint32_t width = paged_width(shape[3], tensor_name);
     return Logical1DShape{
         .batch_count = checked_u32(shape[0], "1D wavelet batch count"),
@@ -138,17 +138,35 @@ struct Logical1DShape {
   if (!input_length.has_value()) {
     return shape;
   }
+  // [B,1,1,W] is flat unless a shorter valid length identifies a padded page.
+  if (shape.rank_four && shape.page_width == 0 && *input_length < shape.length) {
+    shape.page_width = paged_width(shape.length, tensor_name);
+  }
   if (shape.page_width == 0) {
     TT_FATAL(*input_length == shape.length,
              "{} input_length {} must equal the flat tensor length {}", tensor_name, *input_length,
              shape.length);
     return shape;
   }
-  TT_FATAL(*input_length <= shape.length && *input_length + shape.page_width > shape.length,
+  TT_FATAL(*input_length <= shape.length && shape.length - *input_length < shape.page_width,
            "{} input_length {} must lie in the last page of the paged tensor ({} values, {} per "
            "page)",
            tensor_name, *input_length, shape.length, shape.page_width);
   shape.length = *input_length;
+  return shape;
+}
+
+[[nodiscard]] Logical1DShape inverse_input_shape(const ttnn::Tensor &tensor,
+                                                 const Ilwt1DParams &params) {
+  Logical1DShape shape = logical_1d_shape(tensor, "IDWT approximation");
+  // Preserve the flat interpretation for canonical and stick-padded coefficients.
+  // A larger tail in [B,1,1,P] can only come from a single wider page.
+  if (shape.rank_four && shape.page_width == 0) {
+    const uint32_t valid = dwt_coefficient_length(params.original_length, params.scheme_id);
+    if (shape.length >= valid && shape.length - valid >= kStickWidth) {
+      shape.page_width = paged_width(shape.length, "IDWT approximation");
+    }
+  }
   return shape;
 }
 
@@ -203,7 +221,7 @@ void validate_1d_tensor(const ttnn::Tensor &tensor, const char *tensor_name) {
 [[nodiscard]] tt::tt_metal::TensorSpec output_spec_1d(const Logical1DShape &input_shape,
                                                       const uint32_t length,
                                                       const ttnn::MemoryConfig &memory_config) {
-  const uint32_t width = input_shape.page_width != 0 ? input_shape.page_width : kStickWidth;
+  const uint32_t width = coefficient_page_width(input_shape);
   const uint32_t page_count = checked_u32(tt::div_up(length, width), "1D wavelet output pages");
   const ttnn::Shape output_shape =
       input_shape.rank_four ? ttnn::Shape({input_shape.batch_count, 1, page_count, width})
@@ -561,7 +579,7 @@ build_inverse_workload(const Ilwt1DParams &operation_attributes, const Ilwt1DInp
   const auto &approximation_buffer = *tensor_args.approximation.buffer();
   const auto &detail_buffer = *tensor_args.detail.buffer();
   const Logical1DShape coefficient_shape =
-      logical_1d_shape(tensor_args.approximation, "IDWT approximation");
+      inverse_input_shape(tensor_args.approximation, operation_attributes);
   const LiftingInversePlan full_plan = make_inverse_lifting_plan<Scheme>(
       operation_attributes.original_length, coefficient_shape.length,
       operation_attributes.boundary_mode, coefficient_page_width(coefficient_shape));
@@ -673,7 +691,7 @@ void validate_inverse_inputs(const Ilwt1DParams &operation_attributes,
   validate_1d_tensor(tensor_args.approximation, "IDWT approximation input");
   validate_1d_tensor(tensor_args.detail, "IDWT detail input");
   const Logical1DShape coefficient_shape =
-      logical_1d_shape(tensor_args.approximation, "IDWT approximation input");
+      inverse_input_shape(tensor_args.approximation, operation_attributes);
   validate_output_memory_config(operation_attributes.output_memory_config, "IDWT");
   wavelet_tensor_validation::validate_same_device(
       tensor_args.detail, tensor_args.approximation.device(),
@@ -777,7 +795,7 @@ void validate_ilwt_1d(const Ilwt1DParams &operation_attributes, const Ilwt1DInpu
 
 tt::tt_metal::TensorSpec compute_ilwt_1d_output_spec(const Ilwt1DParams &operation_attributes,
                                                      const Ilwt1DInputs &tensor_args) {
-  return output_spec_1d(logical_1d_shape(tensor_args.approximation, "IDWT approximation"),
+  return output_spec_1d(inverse_input_shape(tensor_args.approximation, operation_attributes),
                         operation_attributes.original_length,
                         operation_attributes.output_memory_config);
 }
